@@ -55,10 +55,19 @@ lba_bytes = 4096
 config = "dagu"
 dsc = "Platforms/Xiaomi/daguPkg/dagu.dsc"
 fd = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-packages = ["{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
+packages = [
+  "{uefi}", "{uefi}/Platforms/Xiaomi", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}",
+  "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium",
+]
+# Mu-Silicium GIC spurious-interrupt fix (same base as enuma/sheng).
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
 
 [firmware.defines]
 DEVICE_MODEL = "dagu"
+ENABLE_SECUREBOOT = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "dagu-bringup"
 
 # [bootimg.image] is omitted. ABL/header parameters must be confirmed for
 # UniXNU's boot image on this board. Rinko BoardConfig.mk uses Android boot
