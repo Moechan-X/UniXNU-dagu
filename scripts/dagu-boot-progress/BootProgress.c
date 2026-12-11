@@ -74,6 +74,13 @@ bp_puts(char *dst, unsigned cap, unsigned *pos, const char *s)
 	while (*s && *pos + 1 < cap) dst[(*pos)++] = *s++;
 }
 
+static int
+bp_str_eq(const char *a, const char *b)
+{
+	while (*a && *a == *b) { a++; b++; }
+	return *a == *b;
+}
+
 static void
 bp_put_hex(char *dst, unsigned cap, unsigned *pos, uint64_t v, int width)
 {
@@ -293,10 +300,14 @@ bp_bring_up(const char *tag)
 void
 boot_progress_init(void)
 {
-	/* arm_init context: the booter io_map branch is live here, so the very
-	 * first hook can already take the screen and cover the arm_vm_init window. */
-	bp_queue("DAGU-BP init");
-	bp_bring_up("init: booter map");
+	/*
+	 * arm_init.c:371 context: BEFORE arm_vm_init, so pmap_bootstrap has not
+	 * run yet (virtual_space_start/ttep are set by it) and io_map's booter
+	 * branch would hit pmap.c's panic("pmap_map_bd") on a NULL pte. bp2 died
+	 * exactly this way. Queue only; the first legal map point is the
+	 * arm_vm_init-returned stage hook below.
+	 */
+	bp_queue("DAGU-BP init (no map pre-vm)");
 }
 
 void
@@ -373,6 +384,15 @@ boot_progress_stage(const char *msg)
 {
 	char buf[QUEUE_LEN];
 	unsigned pos = 0;
+	/*
+	 * First map-legal moment: pmap_bootstrap ran inside arm_vm_init. XNU's
+	 * own earliest booter io_maps (serial) happen just after this point.
+	 */
+	if (!gActive && msg && bp_str_eq(msg, "arm_vm_init returned")) {
+		bp_queue(msg);
+		bp_bring_up("post-vm first map");
+		return;
+	}
 	if (msg) bp_puts(buf, sizeof buf, &pos, msg);
 	buf[pos] = 0;
 	bp_line(buf, COLOR_FG);
