@@ -59,8 +59,8 @@ packages = [
   "{uefi}", "{uefi}/Platforms/Xiaomi", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}",
   "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium",
 ]
-# Mu-Silicium GIC spurious-interrupt fix (same base as enuma/sheng).
-patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+# Gic-Spurious patch omitted: the edk2 feed floats to the mu_basecore branch tip and the
+# enuma-era hunk no longer applies cleanly there; revisit once the feed pin is known.
 
 [firmware.defines]
 DEVICE_MODEL = "dagu"
