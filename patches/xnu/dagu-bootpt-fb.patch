@@ -100,7 +100,7 @@
  	.align	7
  	b		.
  	.align	7
-@@ -616,6 +678,16 @@
+@@ -616,6 +678,33 @@
  	/* Setup the KVA bootstrap mapping */
  	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
  	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
@@ -113,6 +113,23 @@
 +	mov		x4, x0
 +	mov		x5, #18
 +	create_bootstrap_mapping x0, x4, x5, x1, x2, x6, x10, x11, x12, x13
++	/*
++	 * The block template is Write-Back cacheable and the scanout reads DRAM:
++	 * a pixel left dirty in a data cache line never reaches the panel (the
++	 * "dashed text" of bp6..bp10). Repaint the panel blocks as Normal
++	 * non-cacheable, the attribute XNU's console uses for a framebuffer. The
++	 * mapping left x2 just past the single L2 page it used; entry 224 (the
++	 * third gigabyte, 0x9C000000 >> 30 == 2) is the first of the 18.
++	 */
++	sub		x1, x2, PGBYTES
++	add		x1, x1, #1792
++	mov		x3, #18
++1:	ldr		x6, [x1]
++	bic		x6, x6, #ARM_TTE_BLOCK_ATTRINDXMASK
++	orr		x6, x6, #ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB)
++	str		x6, [x1], #8
++	subs	x3, x3, #1
++	b.ne	1b
 +
  
  	b Lbootstrap_tables_ready

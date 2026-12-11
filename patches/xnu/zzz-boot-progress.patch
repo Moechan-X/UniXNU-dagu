@@ -4991,7 +4991,7 @@
 +#endif
 --- /dev/null
 +++ b/osfmk/kern/boot_progress.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,38 @@
 +// SPDX-License-Identifier: MIT
 +#ifndef XNU_DAGU_BP_H
 +#define XNU_DAGU_BP_H
@@ -5005,6 +5005,7 @@
 +void boot_progress_stage(const char *);
 +void boot_progress_irq(uint64_t, uint64_t, uint64_t);
 +void boot_progress_kabort(uint32_t, uint64_t, uint64_t);
++void boot_progress_panic(const char *, char *, unsigned long);
 +void boot_progress_poll(void);
 +void boot_progress_user_breakpoint(void *, unsigned);
 +void boot_progress_user_abort(void *, unsigned, uint64_t);
@@ -5020,6 +5021,7 @@
 +#define boot_progress_stage(s) ((void)0)
 +#define boot_progress_irq(...) ((void)0)
 +#define boot_progress_kabort(...) ((void)0)
++#define boot_progress_panic(...) ((void)0)
 +#define boot_progress_poll() ((void)0)
 +#define boot_progress_user_breakpoint(...) ((void)0)
 +#define boot_progress_user_abort(...) ((void)0)
@@ -5069,3 +5071,44 @@
  	if (p->p_crash_behavior != 0 || p == initproc) {
  		proc_handle_critical_exit(p, rv);
  	}
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1,3 +1,4 @@
++#include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -1368,6 +1369,17 @@
+ #pragma clang diagnostic pop
+ 		}
+ 		paniclog_append_noflush("\n");
++#if defined(XNU_DAGU_BP) && XNU_DAGU_BP
++		/*
++		 * dagu diagnostic: the panel death certificate. The formatted message
++		 * has just gone out through consdebug_putc(), and debug_buf_ptr is
++		 * only meaningful once the panic log exists.
++		 */
++		if (debug_buf_base != NULL && debug_buf_ptr != NULL) {
++			boot_progress_panic(debugger_panic_str, debug_buf_base,
++			    (unsigned long)(debug_buf_ptr - debug_buf_base));
++		}
++#endif
+ 	}
+ #if defined(__x86_64__)
+ 	else if (((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1,3 +1,4 @@
++#include <kern/boot_progress.h>
+ /*
+  * Copyright (c) 2007-2011 Apple Inc. All rights reserved.
+  *
+@@ -2147,7 +2148,8 @@
+ 
+ 	arm_set_user_tbi();
+ 
++	boot_progress_stage("arm_vm_init: kernel tables built");
+ 	arm_vm_physmap_init(args);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 
+ #if XNU_MONITOR
