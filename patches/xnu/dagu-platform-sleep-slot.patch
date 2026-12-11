@@ -1,0 +1,28 @@
+From: dagu port
+Subject: [PATCH] arm64: define arm64_platform_sleep_hook (NULL) for ArmCpu weak binding
+
+ArmCpu (UniXNU/ArmCpu) references the board-provided function pointer
+arm64_platform_sleep_hook with weak_import semantics; the iPadOS 17 kernel
+for this tree does not define it, so the static link of the kernel image
+fails on it. Boards without Apple sleep hardware that do not enable the
+platform-sleep boot arg (dagu bring-up default) need only the symbol: the
+NULL value keeps ml_arm_sleep behaviour identical to upstream.
+
+Later: adopt the full sheng-platform-sleep pattern (hook call in
+ml_arm_sleep + arm_init_cpu resume) when suspend is enabled.
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -99,6 +99,12 @@
+ #else
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
++
++/* dagu: board sleep hook slot (see ArmCpu). NULL until platform sleep is
++ * ported; keeps the link resolvable and ml_arm_sleep behaviour unchanged.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
+ extern void arm64_force_wfi_clock_gate(void);
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
