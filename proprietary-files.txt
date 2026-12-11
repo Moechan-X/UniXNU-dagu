@@ -1,0 +1,20 @@
+# Required firmware inputs: relative path | source | SHA-256 | consumer
+# Extracted firmware must live under the git-ignored .cache/firmware directory
+# and is never committed to this repository.
+#
+# Candidate stock package: the last official HyperOS 2 build observed on the
+# target unit, OS2.0.10.0.ULZCNXM (China, dagu). Import only through
+# .cache/firmware after the archive bytes and each extracted member have been
+# hashed on this host. Filename suffixes on Xiaomi packages are not SHA-256
+# pins. This repository does not include unofficial unlock or flash steps.
+#
+# Expected classes (names and hashes are TODO until a verified package or
+# on-device readback is recorded):
+#   QCA6390 WLAN / Bluetooth firmware used by qcom,cnss-qca6390 / qca,qca6390
+#   Himax HX83121 (compatible himax,hxcommon) touch firmware — no .bin name
+#     was present in the opened dagu dtsi
+#   Adreno 650 / GMU firmware (SoC include qcom,adreno-650.2)
+#   UFS and other Qualcomm platform firmware from the same official package
+#
+# TODO(dagu): add one line per extracted file with a measured SHA-256 and
+# the consumer (UEFI package, CNSS, touch, GPU) after the bytes are checked.

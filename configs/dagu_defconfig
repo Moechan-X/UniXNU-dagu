@@ -1,0 +1,15 @@
+# Kernel configuration for dagu (Xiaomi Pad 5 Pro 12.4), stage-1 skeleton.
+# CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build script.
+# This is a source/porting skeleton, not a boot-tested board config.
+# Storage, display, input and GPU remain unset until board inputs and ABI
+# reviews are complete. Do not select iPadOS 27 / macOS 27 / arm64e here.
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+# CONFIG_XNU_NATIVE_UFS is not set
+# CONFIG_XNU_NATIVE_ADRENO is not set
+# CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
+# CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set
+# CONFIG_XNU_ARMVIRT_PLATFORM is not set

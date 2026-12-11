@@ -1,0 +1,103 @@
+# Official format 2 board description for dagu (Xiaomi Pad 5 Pro 12.4, China-region Wi-Fi).
+# Hardware numbers below are either sourced (citation in comments) or left as an explicit TODO.
+# Do not invent DRAM size or userdata GPT geometry.
+schema_version = 2
+
+[board]
+name = "dagu"
+soc = "SM8250-AC"
+soc_source = "sm8250"
+os_profile = "ipados-17.7.11-21H461"
+description = "Xiaomi Pad 5 Pro 12.4 (dagu), China-region Wi-Fi model 22081281AC, SM8250-AC, iPadOS 17.7.11 / arm64 target"
+kit = "dagu"
+# example is omitted (not true). Required identity, SoC pin, OS profile and sourced
+# DTS facts are filled. Critical measured values (DRAM SKU, userdata GPT LBA) remain
+# TODO and are not replaced with guessed numbers. Official `build` / `bootimg` can
+# be attempted only after those inputs and an unlocked bootloader exist.
+
+[components]
+# Stage-1 selection only: inputs for storage, display, input and GPU are not yet
+# complete, so those catalog IDs are not included. Arrays replace inherited arrays.
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+
+[kernel]
+defconfig = "dagu_defconfig"
+# Arrays replace inherited arrays: keep the complete arch → soc → os list.
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+
+[device_tree]
+source = "device:dts/dagu.dts"
+include_dirs = ["soc:dts"]
+
+# [ipsw] is supplied by profiles/os/ipados-17.7.11-21H461 (iPad7,1 / 21H461).
+# Do not retarget this board to iPadOS 27 or macOS 27.
+
+# Userdata GPT geometry must come from this board (or a public source that
+# actually documents dagu first/last LBA). Rinko-Studio/android_device_xiaomi_dagu
+# BoardConfig.mk (66695faea165da63e7a8eac781ea2241df06a6dd) publishes
+# BOARD_USERDATAIMAGE_PARTITION_SIZE := 114755874816, which is a size for one
+# unspecified storage SKU, not a GPT first/last LBA, and dagu shipped 128 / 256 /
+# 512 GB variants. Do not copy elish/enuma LBA numbers.
+# [实测/ROM 2026-12-10] LUN0 (sda, userdata=LUN0 第 34 分区),扇区 4096。
+# first_lba 来自 OS2.0.9.0 fastboot ROM rawprogram0.xml(start_sector=2686976=0x290000,
+# GROW_LAST_PARTITION_TO_FILL_DISK)。last_lba=容量-33,256GB SKU 按 df(/data)=236877788KiB
+# 推算约 0x3B04C35,需首次 fastboot boot recovery 用 sgdisk -p 复核后取消注释。
+[userdata]
+first_lba = 0x290000
+# last_lba = 0x3B04C35   # TODO(on-device): confirm with sgdisk -p /dev/block/sda
+lba_bytes = 4096
+
+[firmware]
+# No uefi-dagu repository is published yet. Paths below are the intended
+# Mu-Silicium layout for a future board package; they are not a claim that
+# the package already exists.
+config = "dagu"
+dsc = "Platforms/Xiaomi/daguPkg/dagu.dsc"
+fd = "Build/daguPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+packages = ["{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
+
+[firmware.defines]
+DEVICE_MODEL = "dagu"
+
+# [bootimg.image] is omitted. ABL/header parameters must be confirmed for
+# UniXNU's boot image on this board. Rinko BoardConfig.mk uses Android boot
+# header version 3 for the stock Linux kernel; that is not evidence for the
+# UniXNU mkbootimg layout (nearby SM8250 UniXNU ports often use header
+# version 1, but that must be verified on dagu, not copied).
+# TODO(dagu): record boot image base/offsets/pagesize/header_version from
+# this board's bootloader contract.
+
+# [bootimg.dtb_node] splash / reserved-memory is omitted. A splash region
+# was not present in the opened dagu overlay/dtsi. Do not copy elish's
+# 0x9c000000 region.
+# TODO(dagu): record reserved-memory / splash from a dagu firmware DTB or
+# a live FDT on this board.
+
+[payload]
+volume = "DAGU"
+size_mib = 192
+loader = "firmware"
+title = "UniXNU"
+kernel_args = ["-v", "serial=3"]
+# [实测 2026-12-10] 本机为 8GB SKU(/proc/meminfo MemTotal 7792072 kB),
+# 与 enuma 相同映射:RamManager 0x80000000 起,8 GiB。仅适用于本机;
+# 6/12GB SKU 的板子需重新实测后改这一行。
+dram_size = "0x200000000"
+
+[payload.adt]
+# 356 is the kona / SM8250 qcom,msm-id (see dts/dagu.dts comments). This is a
+# software ADT identity, not an ECID.
+chip_id = "356"
+unique_chip_id = "required"
+ipad_identity = true
+# root_match_volume_uuid is left unset until userdata is built for this board.
+# The iPadOS 17.7.11 OS profile documents os_volume_uuid
+# 04769D26-2CA0-4825-B443-E2E5F88300F2; do not fill it here until the image exists.
+
+[package]
+# UniXNU checkout relative to this repository (official packaging script).
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-17.7.11-21H461" = "dagu_defconfig"

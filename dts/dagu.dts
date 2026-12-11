@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+/dts-v1/;
+/*
+ * dagu board device tree (format 2: device:dts/dagu.dts).
+ *
+ * Shared SM8250 / SM8250-AC resources come from the SoC feed
+ * dts/sm8250.dtsi (include_dirs = ["soc:dts"]), pinned in feeds.toml
+ * to FFT-infra/UniXNU-sm8250-common 166235ec2480ff0992627b7aafa15c65ce6b4efa.
+ * That DTSI documents register ranges from torvalds/linux sm8250.dtsi
+ * at 5b0764a53235d3c77e1ed674e836e1b3fe1a4b1f.
+ *
+ * Board values below are taken only from public sources that were opened
+ * for this skeleton, or left as TODO. Do not copy elish/enuma DRAM or
+ * userdata numbers.
+ *
+ * Primary board DTS sources (commits recorded when opened):
+ *   LineageOS/android_kernel_xiaomi_sm8250 @
+ *     6b34d24765327d746074c8e53b5ad0d24a51acc7 (lineage-24.0)
+ *     arch/arm64/boot/dts/vendor/qcom/dagu-sm8250-overlay.dts
+ *     arch/arm64/boot/dts/vendor/qcom/dagu-sm8250.dtsi
+ *     arch/arm64/boot/dts/vendor/qcom/dsi-panel-l81a-42-04-0a-video.dtsi
+ *     arch/arm64/boot/dts/vendor/qcom/xiaomi-sm8250-common.dtsi
+ *     arch/arm64/boot/dts/vendor/qcom/kona-v2.1.dtsi (msm-id)
+ *     arch/arm64/boot/dts/vendor/qcom/kona.dtsi (wlan / msm-id family)
+ *   MiCode/kernel_devicetree branch dagu-s-oss @
+ *     67080b597df1100b7813bcfc9cf80aa9bc05766d
+ *     (overlay and dagu-sm8250.dtsi compared; overlay matches LineageOS)
+ *   Rinko-Studio/android_device_xiaomi_dagu @
+ *     66695faea165da63e7a8eac781ea2241df06a6dd (SKU / battery / display specs)
+ */
+/include/ "sm8250.dtsi"
+
+/ {
+	model = "Xiaomi Pad 5 Pro 12.4 (dagu)";
+	compatible = "xiaomi,dagu", "qcom,sm8250";
+
+	/*
+	 * Identity from the stock overlay:
+	 *   model = "Qualcomm Technologies, Inc. xiaomi dagu"
+	 *   qcom,board-id = <51 0>
+	 *   (LineageOS dagu-sm8250-overlay.dts and MiCode dagu-s-oss overlay)
+	 *
+	 * qcom,msm-id is not in the board overlay. The overlay is built on
+	 * kona.dtb, kona-v2.dtb and kona-v2.1.dtb (vendor/qcom/Makefile).
+	 * Those bases set:
+	 *   kona       qcom,msm-id = <356 0x10000>
+	 *   kona-v2    qcom,msm-id = <356 0x20000>
+	 *   kona-v2.1  qcom,msm-id = <356 0x20001>
+	 * SM8250-AC is the kona v2.1 part. The live msm-id still depends on
+	 * the silicon / firmware DTB actually running; do not treat a single
+	 * revision as measured on this unit.
+	 */
+
+	/*
+	 * DRAM: SKUs exist as 6 GB / 8 GB / 12 GB (Rinko-Studio README).
+	 * The stock dagu overlay/dtsi does not publish a /memory reg. The
+	 * kona SoC DTSI uses a zero placeholder, as does this template.
+	 * SM8250 boards commonly map DRAM from 0x80000000, but the size and
+	 * reserved holes are SKU- and firmware-specific and are not filled
+	 * in here.
+	 * TODO(dagu): measure the target SKU (live /memory, /proc/iomem or
+	 * a dagu firmware DTB) and replace this placeholder. Do not pin a
+	 * single size for all SKUs.
+	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0 0 0>;
+	};
+
+	/*
+	 * CPUs, PSCI (smc), GICv3 (0x17a00000 / 0x17a60000) and the 19.2 MHz
+	 * timebase come from soc:dts/sm8250.dtsi:
+	 *   cpu@0..@300  Kryo 585 Silver  (Cortex-A55)
+	 *   cpu@400..@700 Kryo 585 Gold / Gold Prime (Cortex-A77)
+	 * Those eight nodes are not disabled in the SoC include. This board
+	 * does not override CPU status.
+	 *
+	 * UFS controller and PHY (disabled in the SoC include until a storage
+	 * component is selected):
+	 *   ufshc@1d84000  compatible "qcom,sm8250-ufshc","qcom,ufshc"
+	 *   phy@1d87000    compatible "qcom,sm8250-qmp-ufs-phy"
+	 * dagu includes xiaomi-sm8250-common.dtsi, which enables &ufshc_mem
+	 * and &ufsphy_mem as "qcom,ufs-phy-qmp-v4". dagu-sm8250.dtsi only
+	 * adds an hsg4_synclength override. ICE / clocks / SMMU stream IDs
+	 * are not filled here.
+	 *
+	 * Display (not wired into this ADT skeleton; recorded for porting):
+	 *   Dual DSI DPHY video panel dsi-panel-l81a-42-04-0a
+	 *   name "xiaomi 42 04 0a video mode dual dsi dphy panel"
+	 *   timing@0: 800 x 2560 per DSI (comment "1600/2"), 120 Hz, 4 lanes
+	 *   qcom,mdss-dsi-bpp = <24>
+	 *   DSC: version 0x11, bit-per-component = <8>, bit-per-pixel = <8>
+	 *   qcom,mdss-dsi-panel-hdr-enabled
+	 *   Backlight: two KTZ8866 I2C devices at 0x11
+	 *     qupv3_se11_i2c (ktz,ktz8866a) and qupv3_se9_i2c (ktz,ktz8866b)
+	 *     ktz8866,hwen-gpio = <&tlmm 139 0x00>
+	 *   &sde_dp { status = "ok"; } on dagu-sm8250.dtsi
+	 *
+	 * Touch (primary wiring in dagu-sm8250.dtsi):
+	 *   himax_ts@0 on &qupv3_se4_spi, compatible "himax,hxcommon"
+	 *   spi-max-frequency = <4000000>, spi-cpha, CS 0
+	 *   himax,irq-gpio = <&tlmm 39 0x2008>
+	 *   himax,rst-gpio = <&tlmm 100 0x00>
+	 *   himax,panel-coords / display-coords = <0 1600 0 2560>
+	 *   vendor/xiaomi/dagu.config also sets
+	 *     CONFIG_TOUCHSCREEN_HIMAX_IC_HX83121=y
+	 *     CONFIG_TOUCHSCREEN_NT36523_HOSTDL_SPI=y
+	 *   No NT36523 node was present in the opened dagu dtsi.
+	 *   TODO(dagu): confirm whether a second touch IC SKU exists.
+	 *
+	 * Keyboard (dock): nanosic,803 at &qupv3_se2_i2c address 0x4c.
+	 *
+	 * Wireless:
+	 *   kona.dtsi: wlan: qcom,cnss-qca6390@b0000000, compatible "qcom,cnss-qca6390"
+	 *   xiaomi-sm8250-common.dtsi: bluetooth: bt_qca6390, compatible "qca,qca6390"
+	 *   dagu-sm8250.dtsi overrides &wlan and &bluetooth regulator supplies
+	 *   Cellular/modem is not applicable (China-region Wi-Fi model).
+	 *
+	 * USB / video out (dagu-sm8250.dtsi overrides the common defaults):
+	 *   &usb0 { dwc3@a600000 { usb-phy = <&usb2_phy0>, <&usb_qmp_dp_phy>;
+	 *                          maximum-speed = "super-speed"; }; }
+	 *   &usb_qmp_dp_phy { status = "ok"; }
+	 *
+	 * Power / battery (product / device tree, not a UniXNU driver yet):
+	 *   Rinko-Studio README: Li-Po 10000 mAh, non-removable
+	 *   dagu.config: dual BQ27Z561 fuel gauge, QPNP SMB5 dagu, BQ2597X
+	 *   dagu-sm8250.dtsi: mi,pd-power-max = <67> (67 W)
+	 *
+	 * TODO(dagu): reserved-memory / splash / SMMU maps from a dagu
+	 * firmware DTB or live FDT. Do not copy another board's regions.
+	 * The family-common xiaomi-sm8250-common.dtsi records
+	 *   &xbl_aop_mem       reg = <0x0 0x80600000 0x0 0x260000>
+	 *   &disp_rdump_memory reg = <0x0 0xb0400000 0x0 0x01000000>
+	 * Those are inherited by dagu's include of the common file, but they
+	 * are not a complete reserved-memory map and have not been confirmed
+	 * against a dagu-only firmware DTB.
+	 */
+};
+

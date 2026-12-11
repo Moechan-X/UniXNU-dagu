@@ -1,0 +1,11 @@
+# format 2 SoC pin. There is no UniXNU-org SM8250 common repository;
+# community SM8250 / SM8250-AC ports (elish, enuma, alioth) use this feed.
+# Commit 166235ec is the pin recorded for enuma on unixnu.com and in
+# FFT-infra/UniXNU-sm8250-common (alioth used a6e7e36c; the two differ by a README line).
+# Source: https://github.com/FFT-infra/UniXNU-sm8250-common
+#         https://unixnu.com/devices/models/enuma
+[[source]]
+name = "sm8250"
+kind = "soc"
+git = "https://github.com/FFT-infra/UniXNU-sm8250-common"
+commit = "166235ec2480ff0992627b7aafa15c65ce6b4efa"
