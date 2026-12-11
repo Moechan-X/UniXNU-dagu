@@ -49,6 +49,12 @@ extern unsigned char iso_font[256 * 16];
 static volatile uint32_t *gFb;
 static unsigned gWidth = FB_W, gHeight = FB_H, gRowBytes = FB_ROW;
 static volatile int gActive;
+/*
+ * Reentrancy shield: if an exception arrives while we are mid-draw (for
+ * example a fault through a booter mapping that did not survive the static
+ * handover), the diagnostic must bail instead of faulting inside the handler.
+ */
+static volatile int gDrawing;
 static unsigned gCol, gRow;          /* cell cursor */
 static char gQueue[QUEUE_LINES][QUEUE_LEN];
 static unsigned gQueueLines, gQueueCol;
@@ -132,11 +138,16 @@ static void
 bp_fill_row_band(unsigned y0, unsigned height)
 {
 	unsigned y, x;
+	int owner = 0;
+	if (gDrawing) return; /* called from a guarded path already */
+	__atomic_store_n(&gDrawing, 1, __ATOMIC_RELAXED);
+	owner = 1;
 	for (y = 0; y < height; y++) {
 		volatile uint32_t *line = (volatile uint32_t *)((uintptr_t)gFb + (uintptr_t)(y0 + y) * gRowBytes);
 		for (x = 0; x < gWidth; x++) line[x] = COLOR_BG;
 	}
 	__builtin_arm_dsb(3);
+	if (owner) __atomic_store_n(&gDrawing, 0, __ATOMIC_RELAXED);
 }
 
 static void
@@ -154,7 +165,8 @@ static void
 bp_draw_text(const char *s, unsigned color)
 {
 	unsigned x, y;
-	if (!gActive || !gFb) return;
+	if (!gActive || !gFb || gDrawing) return;
+	__atomic_store_n(&gDrawing, 1, __ATOMIC_RELAXED);
 	for (; *s; s++) {
 		char c = *s;
 		if (c == '\n') { bp_newline(); continue; }
@@ -168,6 +180,7 @@ bp_draw_text(const char *s, unsigned color)
 		gCol++;
 	}
 	__builtin_arm_dsb(3);
+	__atomic_store_n(&gDrawing, 0, __ATOMIC_RELAXED);
 }
 
 static void
@@ -181,12 +194,20 @@ bp_line(const char *text, unsigned color)
 	}
 }
 
+/*
+ * io_map() takes its booter branch (virtual_space_start + pmap_map_bd, no kmem
+ * dependency) while startup_phase < STARTUP_SUB_KMEM, and its kmem branch
+ * after; ml_io_map_unmappable wraps both. So one call site is correct at any
+ * boot point, which is why we try at boot_progress_init already. Two attempts
+ * total (init and start); never retried after failure to stay side-effect free.
+ */
 static int
 bp_map_fb(void)
 {
 	vm_offset_t va;
-	if (gMapTried) return 0;
-	gMapTried = 1;
+	if (gFb != 0) return 1;
+	if (gMapTried >= 2) return 0;
+	gMapTried++;
 	va = ml_io_map_unmappable((vm_offset_t)FB_PA, (vm_size_t)FB_SIZE, VM_WIMG_IO);
 	if (va == 0) return 0;
 	gFb = (volatile uint32_t *)va;
@@ -204,23 +225,36 @@ bp_flush_queue(void)
 	gQueueCol = 0;
 }
 
+static void
+bp_bring_up(const char *tag)
+{
+	if (gActive) return;
+	if (!bp_map_fb()) {
+		bp_queue("DAGU-BP fb map failed (both windows)");
+		return;
+	}
+	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
+	bp_fill_row_band(0, gHeight);
+	gCol = 0; gRow = 0;
+	bp_draw_text("XNU DAGU BOOT PROGRESS\n", COLOR_OK);
+	if (tag && tag[0]) { bp_draw_text(tag, COLOR_FG); bp_newline(); }
+	bp_flush_queue();
+}
+
 void
 boot_progress_init(void)
 {
-	/* Runs in arm_init before VM exists: queue only. */
-	bp_queue("DAGU-BP init (queued, pre-VM)");
+	/* arm_init context: the booter io_map branch is live here, so the very
+	 * first hook can already take the screen and cover the arm_vm_init window. */
+	bp_queue("DAGU-BP init");
+	bp_bring_up("init: booter map");
 }
 
 void
 boot_progress_start(void)
 {
-	if (gActive) return;
-	if (!bp_map_fb()) { bp_queue("DAGU-BP no fb map, silent"); return; }
-	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
-	bp_fill_row_band(0, gHeight);
-	gCol = 0; gRow = 0;
-	bp_draw_text("XNU DAGU BOOT PROGRESS\n", COLOR_OK);
-	bp_flush_queue();
+	bp_queue("DAGU-BP start");
+	bp_bring_up("start: kernel bootstrap");
 }
 
 int
@@ -268,13 +302,20 @@ boot_progress_putc(char c)
 		return;
 	}
 	{
-		char ch = c;
-		if (ch < 0x20 || ch == 0x7F) ch = (ch == '\n') ? ch : '.';
-		if (ch == '\n') { bp_newline(); return; }
-		if (ch == '\r') { gCol = 0; return; }
-		if (gCol * GLYPH_W * SCALE + GLYPH_W * SCALE >= gWidth) bp_newline();
-		bp_draw_cell(gCol * GLYPH_W * SCALE, gRow * GLYPH_H * SCALE, (unsigned char)ch, COLOR_FG);
-		gCol++;
+		if (gDrawing) return; /* exception during a draw must not recurse */
+		__atomic_store_n(&gDrawing, 1, __ATOMIC_RELAXED);
+		{
+			char ch = c;
+			if (ch < 0x20 || ch == 0x7F) ch = (ch == '\n') ? ch : '.';
+			if (ch == '\n') { bp_newline(); }
+			else if (ch == '\r') { gCol = 0; }
+			else {
+				if (gCol * GLYPH_W * SCALE + GLYPH_W * SCALE >= gWidth) bp_newline();
+				bp_draw_cell(gCol * GLYPH_W * SCALE, gRow * GLYPH_H * SCALE, (unsigned char)ch, COLOR_FG);
+				gCol++;
+			}
+		}
+		__atomic_store_n(&gDrawing, 0, __ATOMIC_RELAXED);
 	}
 }
 
