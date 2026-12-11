@@ -1,0 +1,119 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -237,22 +237,22 @@
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
+-	b		.
++	b		Ldie_dump
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	/* EL1 SP1 */
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	.align	7
+-	b		.
++	b		Ldie_dump
+ 	/* EL0 64 */
+ 	.align	7
+ 	b		.
+@@ -263,6 +263,68 @@
+ 	.align	7
+ 	b		.
+ 	/* EL0 32 */
++	/*
++	 * dagu diagnostic: early death certificate. Paint a red band, place a green
++	 * 80x80 marker at column (ESR.EC & 7), store exception context to the
++	 * mailbox inside the identity-mapped Display window, then spin.
++	 */
++Ldie_dump:
++	MOV64	x9, 0x9C000000
++	MOV64	x10, 6400
++	mov		x11, #60
++Ldie_band:
++	mov		x12, x9
++	mov		x13, #1600
++Ldie_row:
++	movz	w14, #0xFF00, lsl #16
++	str		w14, [x12]
++	add		x12, x12, #4
++	subs		x13, x13, #1
++	b.ne	Ldie_row
++	add		x9, x9, x10
++	subs		x11, x11, #1
++	b.ne	Ldie_band
++	mrs		x2, ESR_EL1
++	lsr		x2, x2, #26
++	and		x2, x2, #7
++	MOV64	x12, 512000
++	MOV64	x13, 0x9C000000
++	add		x12, x13, x12
++	MOV64	x13, 100
++	mul		x14, x2, x13
++	add		x12, x12, x14
++	MOV64	x15, 0x0000FF00
++	mov		x16, #80
++Ldie_mrow:
++	mov		x13, x12
++	mov		x17, #80
++Ldie_mx:
++	str		w15, [x13]
++	add		x13, x13, #4
++	subs		x17, x17, #1
++	b.ne	Ldie_mx
++	MOV64	x13, 6400
++	add		x12, x12, x13
++	subs		x16, x16, #1
++	b.ne	Ldie_mrow
++	MOV64	x9, 0x9E100000
++	MOV64	x2, 0x44474250
++	str		x2, [x9]
++	mrs		x2, ESR_EL1
++	str		x2, [x9, #8]
++	mrs		x2, ELR_EL1
++	str		x2, [x9, #16]
++	mrs		x2, FAR_EL1
++	str		x2, [x9, #24]
++	mrs		x2, SCTLR_EL1
++	str		x2, [x9, #32]
++	mrs		x2, TTBR0_EL1
++	str		x2, [x9, #40]
++	mrs		x2, TTBR1_EL1
++	str		x2, [x9, #48]
++	str		x30, [x9, #56]
++Ldie_spin:
++	b		Ldie_spin
+ 	.align	7
+ 	b		.
+ 	.align	7
+@@ -616,6 +678,16 @@
+ 	/* Setup the KVA bootstrap mapping */
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
++	/*
++	 * dagu diagnostic: identity map the inherited GOP scanout window
++	 * (Display Reserved 0x9C000000 + 0x2400000, 18 L2 blocks) so early C code
++	 * can paint the panel before arm_vm_init rebuilds the map.
++	 */
++	MOV64	x0, 0x9C000000
++	mov		x4, x0
++	mov		x5, #18
++	create_bootstrap_mapping x0, x4, x5, x1, x2, x6, x10, x11, x12, x13
++
+ 
+ 	b Lbootstrap_tables_ready
+ Lbootstrap_tables_exhausted:

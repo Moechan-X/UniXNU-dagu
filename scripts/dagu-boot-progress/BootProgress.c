@@ -33,6 +33,13 @@ extern unsigned char iso_font[256 * 16];
 #define FB_W    1600u
 #define FB_H    2560u
 #define FB_ROW  (1600u * 4u)
+/*
+ * Crash telemetry mailbox: inside Display Reserved (0x9C000000+0x2300000) but
+ * past the 0xFA0000 bytes of active scanout rows, so the panel never shows it
+ * and arm_vm_init never reserves it. Survives warm reset; DarwinBoot prints it
+ * at the top of the next hand-off screen.
+ */
+#define MAILBOX_PA 0x9E100000ULL
 
 #ifndef VM_WIMG_IO
 #define VM_WIMG_IO 7 /* osfmk/arm/memory_types.h */
@@ -254,14 +261,16 @@ bp_walk_identity(uintptr_t pa)
  * never retried after failure to stay side-effect free.
  */
 static int
-bp_map_fb(void)
+bp_map_fb(int allow_iomap)
 {
 	vm_offset_t va;
 	if (gFb != 0) return 1;
 	if (bp_walk_identity((uintptr_t)FB_PA)) {
+		/* boot PT (dagu-bootpt-fb.patch) already maps the panel 1:1 */
 		gFb = (volatile uint32_t *)(uintptr_t)FB_PA;
 		return 1;
 	}
+	if (!allow_iomap) return 0;   /* pmap_bootstrap not done: io_map would panic */
 	if (gMapTried >= 2) return 0;
 	gMapTried++;
 	va = ml_io_map_unmappable((vm_offset_t)FB_PA, (vm_size_t)FB_SIZE, VM_WIMG_IO);
@@ -282,10 +291,10 @@ bp_flush_queue(void)
 }
 
 static void
-bp_bring_up(const char *tag)
+bp_bring_up(const char *tag, int allow_iomap)
 {
 	if (gActive) return;
-	if (!bp_map_fb()) {
+	if (!bp_map_fb(allow_iomap)) {
 		bp_queue("DAGU-BP fb map failed (both windows)");
 		return;
 	}
@@ -307,14 +316,15 @@ boot_progress_init(void)
 	 * exactly this way. Queue only; the first legal map point is the
 	 * arm_vm_init-returned stage hook below.
 	 */
-	bp_queue("DAGU-BP init (no map pre-vm)");
+	bp_queue("DAGU-BP init");
+	bp_bring_up("init: identity walk", 0);
 }
 
 void
 boot_progress_start(void)
 {
 	bp_queue("DAGU-BP start");
-	bp_bring_up("start: kernel bootstrap");
+	bp_bring_up("start: kernel bootstrap", 1);
 }
 
 int
@@ -388,9 +398,11 @@ boot_progress_stage(const char *msg)
 	 * First map-legal moment: pmap_bootstrap ran inside arm_vm_init. XNU's
 	 * own earliest booter io_maps (serial) happen just after this point.
 	 */
-	if (!gActive && msg && bp_str_eq(msg, "arm_vm_init returned")) {
+	if (!gActive && msg && (bp_str_eq(msg, "arm_vm_init returned") ||
+	    bp_str_eq(msg, "arm_vm_init enter"))) {
 		bp_queue(msg);
-		bp_bring_up("post-vm first map");
+		bp_bring_up(bp_str_eq(msg, "arm_vm_init enter") ? "enter: identity walk"
+		    : "post-vm first map", bp_str_eq(msg, "arm_vm_init enter") ? 0 : 1);
 		return;
 	}
 	if (msg) bp_puts(buf, sizeof buf, &pos, msg);
