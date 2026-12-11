@@ -259,17 +259,17 @@ static const unsigned long long bpDiagFont[] = {
 
 /* Row-major paint; kept branch-cheap. */
 static void
-bp_draw_cell(unsigned x0, unsigned y0, unsigned char ch, unsigned color)
+bp_draw_cell_s(unsigned x0, unsigned y0, unsigned char ch, unsigned color, unsigned scale)
 {
 	unsigned long long bits = 0;
 	unsigned gy, gx, dy, dx, j2;
 	volatile uint32_t *line;
 	if (ch >= 0x20 && (ch - 0x20) < (sizeof bpDiagFont / sizeof bpDiagFont[0]))
 		bits = bpDiagFont[ch - 0x20];
-	for (j2 = 0; j2 < GLYPH_H * SCALE; j2++) {
+	for (j2 = 0; j2 < GLYPH_H * scale; j2++) {
 		line = (volatile uint32_t *)((uintptr_t)gFb +
 		    (uintptr_t)(y0 + j2) * gRowBytes + (uintptr_t)x0 * 4);
-		for (gx = 0; gx < GLYPH_W * SCALE; gx++) line[gx] = COLOR_BG;
+		for (gx = 0; gx < GLYPH_W * scale; gx++) line[gx] = COLOR_BG;
 	}
 	for (gy = 0; gy < 12; gy++) {
 		unsigned long long data = (gy < 6) ? ((bits >> 32) >> (gy * 5))
@@ -277,14 +277,20 @@ bp_draw_cell(unsigned x0, unsigned y0, unsigned char ch, unsigned color)
 		if (!data) continue;
 		for (gx = 0; gx < 5; gx++) {
 			if (!((data >> gx) & 1ULL)) continue;
-			for (dy = 0; dy < SCALE; dy++) {
+			for (dy = 0; dy < scale; dy++) {
 				line = (volatile uint32_t *)((uintptr_t)gFb +
-				    (uintptr_t)(y0 + gy * SCALE + dy) * gRowBytes +
-				    (uintptr_t)(x0 + gx * SCALE) * 4);
-				for (dx = 0; dx < SCALE; dx++) line[dx] = color;
+				    (uintptr_t)(y0 + gy * scale + dy) * gRowBytes +
+				    (uintptr_t)(x0 + gx * scale) * 4);
+				for (dx = 0; dx < scale; dx++) line[dx] = color;
 			}
 		}
 	}
+}
+
+static void
+bp_draw_cell(unsigned x0, unsigned y0, unsigned char ch, unsigned color)
+{
+	bp_draw_cell_s(x0, y0, ch, color, SCALE);
 }
 
 static void
@@ -341,12 +347,49 @@ bp_draw_text(const char *s, unsigned color)
 	__atomic_store_n(&gDrawing, 0, __ATOMIC_RELAXED);
 }
 
+/*
+ * Photo-proof channel: the most recent line is re-echoed twice as large in a
+ * fixed bottom band, so whichever line the boot dies on, that line occupies
+ * the biggest glyphs on the panel (readable even from a blurry photo).
+ */
+#define ECHO_SCALE 9u
+#define ECHO_ROWS  2u
+#define ECHO_COLS  28u
+#define ECHO_Y     (FB_H - ECHO_ROWS * GLYPH_H * ECHO_SCALE - 4u)
+
+static void
+bp_echo(const char *text)
+{
+	unsigned r, i, x, y;
+	if (!gActive || !gFb) return;
+	{
+		unsigned j, k;
+		for (j = 0; j < ECHO_ROWS * GLYPH_H * ECHO_SCALE; j++) {
+			volatile uint32_t *ln = (volatile uint32_t *)((uintptr_t)gFb +
+			    (uintptr_t)(ECHO_Y + j) * gRowBytes);
+			for (k = 0; k < gWidth; k++) ln[k] = COLOR_BG;
+		}
+	}
+	for (r = 0; r < ECHO_ROWS; r++) {
+		y = ECHO_Y + r * GLYPH_H * ECHO_SCALE;
+		for (i = 0; i < ECHO_COLS; i++) {
+			unsigned idx = r * ECHO_COLS + i;
+			char c = (idx < 60 && text[idx]) ? text[idx] : 0;
+			if (!c) break;
+			x = 8 + i * GLYPH_W * ECHO_SCALE;
+			bp_draw_cell_s(x, y, (unsigned char)c, COLOR_EX, ECHO_SCALE);
+		}
+	}
+	__builtin_arm_dsb(3);
+}
+
 static void
 bp_line(const char *text, unsigned color)
 {
 	if (gActive) {
 		bp_draw_text(text, color);
 		bp_newline();
+		bp_echo(text);
 	} else {
 		bp_queue(text);
 	}
