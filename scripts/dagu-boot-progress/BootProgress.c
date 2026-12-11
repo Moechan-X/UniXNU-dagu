@@ -22,11 +22,11 @@
 #include <machine/machine_routines.h>
 #include <kern/boot_progress.h>
 
-/* osfmk/console/iso_font.c, linked through video_console.o. */
+/* iso_font kept only for the sanity probe; painting uses bpDiagFont below. */
 extern unsigned char iso_font[256 * 16];
-#define GLYPH_W 8
-#define GLYPH_H 16
-#define SCALE 2u
+#define GLYPH_W 6
+#define GLYPH_H 14
+#define SCALE 4u
 
 #define FB_PA   0x9C000000ULL
 #define FB_SIZE 0x02300000ULL
@@ -180,24 +180,88 @@ bp_queue(const char *line)
 	bp_mb_line(line);
 }
 
+/*
+ * Proven on-panel 5x12 glyph set (AOSP static12, same table DiagDraw uses at
+ * scale 4 on this exact GOP mode). One uint64 per character from 0x20:
+ * rows 0..5 in bits 63..34 (5 bits/row), rows 6..11 in bits 31..2; bit0 of a
+ * row is the leftmost column.
+ */
+static const unsigned long long bpDiagFont[] = {
+  0x0000000000000000, 0x0842108000020084,
+  0x0005294000000000, 0x15F528000000295F,
+  0x1C52F88000023E94, 0x088556400004D542,
+  0x04528800000B2725, 0x0002108000000000,
+  0x0421108800821042, 0x1084108200221108,
+  0x0957548000000000, 0x3E42000000000084,
+  0x0000000000223000, 0x3E00000000000000,
+  0x0000000000471000, 0x0884420000008442,
+  0x2318A88000022A31, 0x08429880000F9084,
+  0x1108C5C0000F8444, 0x1C4443E000074610,
+  0x14A62100000423E9, 0x26D087E000074610,
+  0x1E10C5C000074631, 0x088443E000010844,
+  0x1D18C5C000074631, 0x3D18C5C000074610,
+  0x08E2000000471000, 0x08E2000000223000,
+  0x0222220000082082, 0x01F00000000003E0,
+  0x2082082000008888, 0x1108C5C000020084,
+  0x2B98C5C0000F05B5, 0x2318A8800008C63F,
+  0x1D2949E00007CA52, 0x0210C5C000074421,
+  0x252949E00007CA52, 0x1E1087E0000F8421,
+  0x1E1087E000008421, 0x0210C5C000074639,
+  0x3F18C6200008C631, 0x084211C000071084,
+  0x1084238000032508, 0x0654C6200008C525,
+  0x02108420000F8421, 0x2B5DC6200008C631,
+  0x2B59CE200008C739, 0x2318C5C000074631,
+  0x1F18C5E000008421, 0x2318C5C001075631,
+  0x1F18C5E00008C525, 0x1C10C5C000074610,
+  0x084213E000021084, 0x2318C62000074631,
+  0x1518C6200002114A, 0x2B18C620000556B5,
+  0x08A546200008C54A, 0x08A5462000021084,
+  0x088443E0000F8442, 0x0421084E00E10842,
+  0x0821042000084108, 0x1084210E00E42108,
+  0x0008A88000000000, 0x0000000001F00000,
+  0x0000010400000000, 0x20E00000000B663E,
+  0x22F084200007C631, 0x22E0000000074421,
+  0x23E84200000F4631, 0x22E000000007443F,
+  0x1E21498000010842, 0x22E000001D187A31,
+  0x26D084200008C631, 0x0860100000071084,
+  0x10C020000C94A108, 0x0A9084200008A4A3,
+  0x084210C000071084, 0x2AB000000008D6B5,
+  0x26D000000008C631, 0x22E0000000074631,
+  0x22F000000210BE31, 0x23E0000021087A31,
+  0x26D0000000008421, 0x22E0000000074506,
+  0x04F1080000064842, 0x23100000000B6631,
+  0x2310000000022951, 0x23100000000556B5,
+  0x151000000008A884, 0x231000001D185B31,
+  0x11F00000000F8444, 0x0642109801821084,
+  0x0842108000021084, 0x3042108300321084,
+  0x0004D64000000000, 0x0000000000000000,
+};
+
 /* Row-major paint; kept branch-cheap. */
 static void
 bp_draw_cell(unsigned x0, unsigned y0, unsigned char ch, unsigned color)
 {
-	unsigned row, col, sy, sx;
-	for (row = 0; row < GLYPH_H; row++) {
-		unsigned char bits = iso_font[(unsigned)ch * GLYPH_H + row];
-		if (!bits) continue;
-		for (col = 0; col < GLYPH_W; col++) {
-			if (!(bits & (0x80 >> col))) continue;
-			for (sy = 0; sy < SCALE; sy++) {
-				uintptr_t p = (uintptr_t)x0 + (col * SCALE) * 4;
-				volatile uint32_t *line;
-				for (sx = 0; sx < SCALE; sx++) {
-					line = (volatile uint32_t *)((uintptr_t)gFb +
-					    (uintptr_t)(y0 + row * SCALE + sy) * gRowBytes + p + (uintptr_t)sx * 4);
-					*line = color;
-				}
+	unsigned long long bits = 0;
+	unsigned gy, gx, dy, dx, j2;
+	volatile uint32_t *line;
+	if (ch >= 0x20 && (ch - 0x20) < (sizeof bpDiagFont / sizeof bpDiagFont[0]))
+		bits = bpDiagFont[ch - 0x20];
+	for (j2 = 0; j2 < GLYPH_H * SCALE; j2++) {
+		line = (volatile uint32_t *)((uintptr_t)gFb +
+		    (uintptr_t)(y0 + j2) * gRowBytes + (uintptr_t)x0 * 4);
+		for (gx = 0; gx < GLYPH_W * SCALE; gx++) line[gx] = COLOR_BG;
+	}
+	for (gy = 0; gy < 12; gy++) {
+		unsigned long long data = (gy < 6) ? ((bits >> 32) >> (gy * 5))
+		                                   : ((bits & 0xFFFFFFFFULL) >> ((gy - 6) * 5));
+		if (!data) continue;
+		for (gx = 0; gx < 5; gx++) {
+			if (!((data >> gx) & 1ULL)) continue;
+			for (dy = 0; dy < SCALE; dy++) {
+				line = (volatile uint32_t *)((uintptr_t)gFb +
+				    (uintptr_t)(y0 + gy * SCALE + dy) * gRowBytes +
+				    (uintptr_t)(x0 + gx * SCALE) * 4);
+				for (dx = 0; dx < SCALE; dx++) line[dx] = color;
 			}
 		}
 	}
