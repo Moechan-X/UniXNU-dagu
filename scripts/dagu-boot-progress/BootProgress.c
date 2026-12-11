@@ -37,9 +37,63 @@ extern unsigned char iso_font[256 * 16];
  * Crash telemetry mailbox: inside Display Reserved (0x9C000000+0x2300000) but
  * past the 0xFA0000 bytes of active scanout rows, so the panel never shows it
  * and arm_vm_init never reserves it. Survives warm reset; DarwinBoot prints it
- * at the top of the next hand-off screen.
+ * at the top of the next hand-off screen. Same identity window as the panel:
+ * anywhere the screen is writable, the mailbox is too.
  */
+#ifndef MAILBOX_PA
 #define MAILBOX_PA 0x9E100000ULL
+#endif
+#define MB_MAGIC   0x3150424455ULL /* 'DBP1' plus guard */
+#define MB_LINES   40
+#define MB_LINELEN 96
+
+static volatile uint64_t *gMb;
+static unsigned gMbLines;
+
+static void
+bp_mb_reset(void)
+{
+	volatile uint64_t *mb = (volatile uint64_t *)(uintptr_t)MAILBOX_PA;
+	mb[0] = MB_MAGIC;
+	mb[1] = 0;              /* seq */
+	mb[2] = 0; mb[3] = 0; mb[4] = 0; /* esr elr far */
+	mb[5] = 0;              /* line count */
+	gMb = mb;
+	gMbLines = 0;
+}
+
+static void
+bp_mb_line(const char *s)
+{
+	volatile unsigned char *row;
+	unsigned i, n;
+	if (gMb == 0) return;
+	n = (unsigned)gMb[5];
+	if (n >= MB_LINES) {
+		/* shift out the oldest line, keep the newest */
+		volatile unsigned char *base = (volatile unsigned char *)(gMb + 6);
+		for (i = 0; i < (MB_LINES - 1) * MB_LINELEN; i++)
+			base[i] = base[i + MB_LINELEN];
+		n = MB_LINES - 1;
+		gMb[5] = n;
+	}
+	row = (volatile unsigned char *)(gMb + 6) + (size_t)n * MB_LINELEN;
+	for (i = 0; i + 1 < MB_LINELEN && s[i]; i++) row[i] = (unsigned char)s[i];
+	row[i] = 0;
+	gMb[5] = n + 1;
+	gMb[1] = gMb[1] + 1;
+	__builtin_arm_dsb(3);
+}
+
+static void
+bp_mb_note(uint64_t esr, uint64_t elr, uint64_t far)
+{
+	if (gMb == 0) return;
+	gMb[2] = esr;
+	gMb[3] = elr;
+	gMb[4] = far;
+	__builtin_arm_dsb(3);
+}
 
 #ifndef VM_WIMG_IO
 #define VM_WIMG_IO 7 /* osfmk/arm/memory_types.h */
@@ -123,6 +177,7 @@ bp_queue(const char *line)
 	gQueue[gQueueLines][pos] = 0;
 	gQueueLines++;
 	gQueueCol = 0;
+	bp_mb_line(line);
 }
 
 /* Row-major paint; kept branch-cheap. */
@@ -299,10 +354,39 @@ bp_bring_up(const char *tag, int allow_iomap)
 		return;
 	}
 	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
+	bp_mb_reset();
+	bp_mb_line(tag && tag[0] ? tag : "bring_up");
 	bp_fill_row_band(0, gHeight);
-	gCol = 0; gRow = 0;
+	/*
+	 * Geometry self-test: three saturated horizontal bands. If the identity
+	 * mapping and the 6400-byte pitch are right, the screen shows clean
+	 * red/green/blue stripes stacked at the top; anything else (offset
+	 * diagonals, wrong colors, no bands) localises the addressing bug.
+	 */
+	bp_fill_row_band(0, 200);            /* keep black baseline */
+	{
+		static const unsigned bands[3] = {0xFF0000u, 0x00FF00u, 0x0000FFu};
+		unsigned b, y, x;
+		for (b = 0; b < 3; b++) {
+			for (y = 220 + b * 200; y < 220 + b * 200 + 180 && y < gHeight; y++) {
+				volatile uint32_t *line = (volatile uint32_t *)
+				    ((uintptr_t)gFb + (uintptr_t)y * gRowBytes);
+				for (x = 0; x < gWidth; x++) line[x] = bands[b];
+			}
+		}
+		__builtin_arm_dsb(3);
+	}
+	gCol = 0; gRow = 760 / (GLYPH_H * SCALE);
 	bp_draw_text("XNU DAGU BOOT PROGRESS\n", COLOR_OK);
 	if (tag && tag[0]) { bp_draw_text(tag, COLOR_FG); bp_newline(); }
+	{
+		/* iso_font sanity: a zero glyph table would clear-and-show-nothing,
+		 * exactly the bp5 symptom; report it to the mailbox either way. */
+		unsigned i, nonzero = 0;
+		for (i = 0; i < 256 * 16; i++) nonzero |= iso_font[i];
+		bp_mb_line(nonzero ? "iso_font ok" : "iso_font ALL ZERO");
+		bp_draw_text(nonzero ? "[iso_font ok]\n" : "[iso_font ZERO]\n", COLOR_FG);
+	}
 	bp_flush_queue();
 }
 
@@ -398,6 +482,7 @@ boot_progress_stage(const char *msg)
 	 * First map-legal moment: pmap_bootstrap ran inside arm_vm_init. XNU's
 	 * own earliest booter io_maps (serial) happen just after this point.
 	 */
+	if (gActive) bp_mb_line(msg ? msg : "");
 	if (!gActive && msg && (bp_str_eq(msg, "arm_vm_init returned") ||
 	    bp_str_eq(msg, "arm_vm_init enter"))) {
 		bp_queue(msg);
@@ -443,6 +528,7 @@ boot_progress_kabort(uint32_t esr, uint64_t elr, uint64_t far)
 	bp_put_hex(buf, sizeof buf, &pos, far, 16);
 	buf[pos] = 0;
 	bp_line(buf, COLOR_EX);
+	bp_mb_note((uint64_t)esr, elr, far);
 	/* A dying kernel keeps scheduling aborts; do not loop the framebuffer. */
 	__atomic_store_n(&gActive, 0, __ATOMIC_RELAXED);
 }
