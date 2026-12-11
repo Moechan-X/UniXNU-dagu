@@ -64,7 +64,8 @@
 	 */
 	memory@0 {
 		device_type = "memory";
-		reg = <0 0 0 0>;
+		/* measured on the target unit (2026-12-10): 8 GB SKU, DDR base 0x80000000 */
+		reg = <0x0 0x80000000 0x2 0x0>;
 	};
 
 	/*
