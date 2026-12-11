@@ -19,7 +19,7 @@ if not record_path.is_file():
     raise SystemExit(f'missing compile record: {record_path}')
 record = json.loads(record_path.read_text().strip().rstrip(','))
 
-source = ROOT / 'package/dagu/BootProgress.c'
+source = ROOT / 'scripts/dagu-boot-progress/BootProgress.c'
 obj = OUT / 'BootProgress.o'
 
 command = []
