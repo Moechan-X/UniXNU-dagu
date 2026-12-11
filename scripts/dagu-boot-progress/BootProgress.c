@@ -21,6 +21,9 @@
 #include <stddef.h>
 #include <machine/machine_routines.h>
 #include <kern/boot_progress.h>
+#if !defined(__aarch64__)
+#define __builtin_arm_yield() ((void)0)
+#endif
 
 /* iso_font kept only for the sanity probe; painting uses bpDiagFont below. */
 extern unsigned char iso_font[256 * 16];
@@ -135,6 +138,25 @@ static volatile int gActive;
  * example a fault through a booter mapping that did not survive the static
  * handover), the diagnostic must bail instead of faulting inside the handler.
  */
+static volatile int gBusy;
+
+static int
+bp_acquire(void)
+{
+	unsigned spins = 0;
+	while (__atomic_exchange_n(&gBusy, 1, __ATOMIC_ACQUIRE)) {
+		if (++spins > 4000000u) return -1;
+		__builtin_arm_yield();
+	}
+	return 1;
+}
+
+static void
+bp_release(void)
+{
+	__atomic_store_n(&gBusy, 0, __ATOMIC_RELEASE);
+}
+
 static volatile int gDrawing;
 static unsigned gCol, gRow;          /* cell cursor */
 static char gQueue[QUEUE_LINES][QUEUE_LEN];
@@ -387,9 +409,11 @@ static void
 bp_line(const char *text, unsigned color)
 {
 	if (gActive) {
+		int got = bp_acquire();
 		bp_draw_text(text, color);
 		bp_newline();
 		bp_echo(text);
+		if (got > 0) bp_release();
 	} else {
 		bp_queue(text);
 	}
@@ -488,6 +512,7 @@ bp_bring_up(const char *tag, int allow_iomap)
 	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
 	bp_mb_reset();
 	bp_mb_line(tag && tag[0] ? tag : "bring_up");
+	bp_acquire();
 	bp_fill_row_band(0, gHeight);
 	/*
 	 * Geometry self-test: three saturated horizontal bands. If the identity
@@ -520,6 +545,7 @@ bp_bring_up(const char *tag, int allow_iomap)
 		bp_draw_text(nonzero ? "[iso_font ok]\n" : "[iso_font ZERO]\n", COLOR_FG);
 	}
 	bp_flush_queue();
+	bp_release();
 }
 
 void
@@ -652,10 +678,9 @@ boot_progress_kabort(uint32_t esr, uint64_t elr, uint64_t far)
 	bp_puts(buf, sizeof buf, &pos, " far ");
 	bp_put_hex(buf, sizeof buf, &pos, far, 16);
 	buf[pos] = 0;
-	bp_line(buf, COLOR_EX);
-	bp_mb_note((uint64_t)esr, elr, far);
-	/* A dying kernel keeps scheduling aborts; do not loop the framebuffer. */
 	__atomic_store_n(&gActive, 0, __ATOMIC_RELAXED);
+	bp_queue(buf);
+	bp_mb_note((uint64_t)esr, elr, far);
 }
 
 void
