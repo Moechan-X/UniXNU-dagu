@@ -104,6 +104,11 @@ ipad_identity = true
 # The iPadOS 17.7.11 OS profile documents os_volume_uuid
 # 04769D26-2CA0-4825-B443-E2E5F88300F2; do not fill it here until the image exists.
 
+[bootimg]
+# HyperOS live FDT (dd of /sys/firmware/fdt with DTBO applied) from the dagu
+# mainline port; same input proven in the local Mu-Silicium fastboot-boot build.
+dtb = "device:bootimg/dagu.dtb"
+
 [package]
 # UniXNU checkout relative to this repository (official packaging script).
 unixnu = "../UniXNU"
