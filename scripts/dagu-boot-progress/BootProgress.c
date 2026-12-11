@@ -194,18 +194,67 @@ bp_line(const char *text, unsigned color)
 	}
 }
 
+#if defined(__aarch64__)
+#define BP_RSR64(name) __builtin_arm_rsr64(name)
+#else
+#define BP_RSR64(name) 0ULL
+#endif
+
+/*
+ * Read-only walk of the live TTBR0 regime looking for an identity mapping of
+ * the framebuffer PA. Zero side effects: on a donor boot PT (iBoot style,
+ * low PA identity-mapped) this finds 0x9C000000 directly and we never need
+ * io_map at all. 4K granule only; bounded to 8 table hops.
+ */
+static int
+bp_walk_identity(uintptr_t pa)
+{
+	uint64_t tcr = BP_RSR64("tcr_el1");
+	uint64_t ttbr = BP_RSR64("ttbr0_el1");
+	unsigned t0sz, va_bits, n, level, shift, i;
+	uint64_t desc, *table;
+	if (tcr == 0) return 0;                    /* host smoke or unreadable */
+	if (((tcr >> 23) & 1u) != 0) return 0;     /* EPD0: TTBR0 disabled */
+	if (((tcr >> 22) & 3u) != 0) return 0;     /* TG0 != 4K */
+	t0sz = (unsigned)(tcr & 0x3F);
+	if (t0sz > 39 || t0sz < 16) return 0;
+	va_bits = 64 - t0sz;
+	if (pa >> va_bits) return 0;
+	n = (va_bits - 12 + 8) / 9;                /* levels in use */
+	if (n < 1 || n > 4) return 0;
+	level = 4 - n;
+	desc = ttbr & 0x0000FFFFFFFFFFFFULL & ~0xFFFULL;
+	if (desc == 0) return 0;                    /* no root table: never deref */
+	for (i = 0; i < 8 && level <= 3; i++) {
+		shift = (level == 0) ? 39u : (30u - 9u * (level - 1));
+		table = (uint64_t *)(uintptr_t)desc;
+		desc = table[(pa >> shift) & 511u];
+		if ((desc & 1u) == 0) return 0;        /* invalid */
+		if ((desc & 2u) != 0) {                /* table: descend */
+			desc &= 0x0000FFFFFFFFF000ULL;
+			level++;
+			continue;
+		}
+		return 1;                              /* block/page leaf: mapped */
+	}
+	return 0;
+}
+
 /*
  * io_map() takes its booter branch (virtual_space_start + pmap_map_bd, no kmem
  * dependency) while startup_phase < STARTUP_SUB_KMEM, and its kmem branch
- * after; ml_io_map_unmappable wraps both. So one call site is correct at any
- * boot point, which is why we try at boot_progress_init already. Two attempts
- * total (init and start); never retried after failure to stay side-effect free.
+ * after; ml_io_map_unmappable wraps both. Two attempts total (init and start);
+ * never retried after failure to stay side-effect free.
  */
 static int
 bp_map_fb(void)
 {
 	vm_offset_t va;
 	if (gFb != 0) return 1;
+	if (bp_walk_identity((uintptr_t)FB_PA)) {
+		gFb = (volatile uint32_t *)(uintptr_t)FB_PA;
+		return 1;
+	}
 	if (gMapTried >= 2) return 0;
 	gMapTried++;
 	va = ml_io_map_unmappable((vm_offset_t)FB_PA, (vm_size_t)FB_SIZE, VM_WIMG_IO);
@@ -342,6 +391,28 @@ boot_progress_process_stage(int pid, const char *name, const char *msg)
 	if (msg) bp_puts(buf, sizeof buf, &pos, msg);
 	buf[pos] = 0;
 	bp_line(buf, COLOR_FG);
+}
+
+/*
+ * Kernel-mode synchronous abort (the handle_kernel_abort funnel in sleh.c).
+ * During the bring-up window this is the single most likely death site, so
+ * the line goes out both queued and, when possible, live on screen.
+ */
+void
+boot_progress_kabort(uint32_t esr, uint64_t elr, uint64_t far)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "!! KABORT esr ");
+	bp_put_hex(buf, sizeof buf, &pos, esr, 8);
+	bp_puts(buf, sizeof buf, &pos, " pc ");
+	bp_put_hex(buf, sizeof buf, &pos, elr, 16);
+	bp_puts(buf, sizeof buf, &pos, " far ");
+	bp_put_hex(buf, sizeof buf, &pos, far, 16);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_EX);
+	/* A dying kernel keeps scheduling aborts; do not loop the framebuffer. */
+	__atomic_store_n(&gActive, 0, __ATOMIC_RELAXED);
 }
 
 void
