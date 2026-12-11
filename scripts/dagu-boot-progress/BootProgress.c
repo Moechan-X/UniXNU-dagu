@@ -85,6 +85,26 @@ bp_mb_line(const char *s)
 	__builtin_arm_dsb(3);
 }
 
+/* append one char to the newest mailbox line, opening a fresh one as needed */
+static void
+bp_mb_putc(char c)
+{
+	volatile unsigned char *base, *row;
+	unsigned n, i;
+	if (gMb == 0) return;
+	n = (unsigned)gMb[5];
+	if (n == 0) {
+		if (gMb == 0) return;
+		bp_mb_line("");
+		n = (unsigned)gMb[5];
+		if (n == 0) return;
+	}
+	base = (volatile unsigned char *)(gMb + 6);
+	row = base + (size_t)(n - 1) * MB_LINELEN;
+	for (i = 0; i + 1 < MB_LINELEN && row[i]; i++) ;
+	if (c >= 0x20 && c < 0x7F) { row[i] = (unsigned char)c; row[i + 1] = 0; }
+}
+
 static void
 bp_mb_note(uint64_t esr, uint64_t elr, uint64_t far)
 {
@@ -286,11 +306,16 @@ bp_fill_row_band(unsigned y0, unsigned height)
 static void
 bp_newline(void)
 {
+	static int capped;
 	gCol = 0;
 	gRow++;
-	if (gRow * GLYPH_H * SCALE >= gHeight) {
-		gRow = 0; /* wrap over the top instead of a 16MB scroll copy */
-		if (gFb) bp_fill_row_band(0, gHeight);
+	if ((gRow + 1) * GLYPH_H * SCALE >= gHeight) {
+		/*
+		 * Freeze at the bottom row: the last painted line is the death
+		 * marker and must never be overwritten by a wrap cycle.
+		 */
+		if (!capped) { capped = 1; bp_mb_line("!! SCREEN CAP HIT"); }
+		gRow = (gHeight - GLYPH_H * SCALE - 2) / (GLYPH_H * SCALE);
 	}
 }
 
@@ -519,21 +544,14 @@ boot_progress_putc(char c)
 		if (n + 1 < QUEUE_LEN) { tail[n] = c; tail[n + 1] = 0; }
 		return;
 	}
-	{
-		if (gDrawing) return; /* exception during a draw must not recurse */
-		__atomic_store_n(&gDrawing, 1, __ATOMIC_RELAXED);
-		{
-			char ch = c;
-			if (ch < 0x20 || ch == 0x7F) ch = (ch == '\n') ? ch : '.';
-			if (ch == '\n') { bp_newline(); }
-			else if (ch == '\r') { gCol = 0; }
-			else {
-				if (gCol * GLYPH_W * SCALE + GLYPH_W * SCALE >= gWidth) bp_newline();
-				bp_draw_cell(gCol * GLYPH_W * SCALE, gRow * GLYPH_H * SCALE, (unsigned char)ch, COLOR_FG);
-				gCol++;
-			}
-		}
-		__atomic_store_n(&gDrawing, 0, __ATOMIC_RELAXED);
+	/*
+	 * kprintf flood: RAM mailbox only. The panel stays reserved for our own
+	 * stage lines (few, readable, frozen at the last one); the full console
+	 * text remains recoverable from the 0x9E100000 mailbox transcript.
+	 */
+	if (gMb != 0) {
+		if (c == '\n') bp_mb_line("");
+		else bp_mb_putc(c);
 	}
 }
 
