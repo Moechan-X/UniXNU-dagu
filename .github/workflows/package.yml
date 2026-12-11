@@ -66,13 +66,18 @@ jobs:
             echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
             exit 1
           fi
+      - uses: actions/checkout@v4
+        with:
+          repository: Moechan-X/darwinboot-dbg
+          path: darwinboot-dbg
+          token: ${{ secrets.UNIXNU_GITHUB_PAT }}
       - name: package
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
           UNIXNU_DTB: bootimg/dagu.dtb
           GITHUB_TOKEN: ${{ github.token }}
-        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-dagu
+        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-dagu --local-module DarwinBoot=../darwinboot-dbg
       - name: images
         uses: actions/upload-artifact@v4
         with:
