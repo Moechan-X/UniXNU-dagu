@@ -25,6 +25,10 @@ defconfig = "dagu_defconfig"
 # Arrays replace inherited arrays: keep the complete arch → soc → os list.
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8250.config", "os:configs/ipados.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series", "device:patches/xnu/os-series", "device:patches/xnu/series"]
+# Kernel-stage component recipes still run implicitly (no component: entry keeps
+# explicit mode off); this appends the board diagnostic archive that
+# CONFIG_XNU_EXTRA_LD_ARCHIVES force-loads.
+archives = ["build-dagu-boot-progress.py"]
 
 [device_tree]
 source = "device:dts/dagu.dts"

@@ -13,3 +13,9 @@ CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 # CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set
 # CONFIG_XNU_ARMVIRT_PLATFORM is not set
+# Self-contained boot-progress diagnostic (package/dagu/BootProgress.c).
+# XNU_EXTRA_CFLAGS replaces the baseline default, so repeat the -Wno set and add
+# the macro that arms the zzz-boot-progress hook sites; the archive is added via
+# XNU_EXTRA_LD_ARCHIVES inside the (already enabled) CORECRYPTO14 link block.
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_DAGU_BP=1"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/boot-progress/libDaguBP.a"

@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: MIT
+/*
+ * dagu bring-up boot-progress diagnostic (self-contained).
+ *
+ * Unlike the upstream sheng BootProgress layer this file needs no legacy-GOP
+ * display personality: the only kernel services it uses are ml_io_map_unmappable
+ * (to map the inherited UEFI GOP scanout at 0x9C000000) and the console TU's
+ * global iso_font glyph table. Everything logged before the mapping exists is
+ * queued in kernel BSS and painted at boot_progress_start(), which runs on the
+ * kernel bootstrap thread once VM/kalloc are definitely live. If any of the
+ * preparation fails the file goes silent and every entry point reduces to a
+ * bounded store, so the diagnostic can never crash the boot it observes.
+ *
+ * Framebuffer facts (inputs/board-facts-dagu.md): Xiaomi ABL scanout,
+ * 1600x2560, BGRX8, pitch 1600*4, Display Reserved 0x9C000000+0x2300000.
+ * The same values travel to the kernel in boot_args+0x28 Video[6] written by
+ * our DarwinBoot; bind() from video_console.c overrides them when the console
+ * ever establishes its own mapping.
+ */
+#include <stdint.h>
+#include <stddef.h>
+#include <machine/machine_routines.h>
+#include <kern/boot_progress.h>
+
+/* osfmk/console/iso_font.c, linked through video_console.o. */
+extern unsigned char iso_font[256 * 16];
+#define GLYPH_W 8
+#define GLYPH_H 16
+#define SCALE 2u
+
+#define FB_PA   0x9C000000ULL
+#define FB_SIZE 0x02300000ULL
+#define FB_W    1600u
+#define FB_H    2560u
+#define FB_ROW  (1600u * 4u)
+
+#ifndef VM_WIMG_IO
+#define VM_WIMG_IO 7 /* osfmk/arm/memory_types.h */
+#endif
+
+#define COLOR_BG 0x000000u
+#define COLOR_FG 0xE8E8E8u
+#define COLOR_EX 0xFF4040u /* exceptions */
+#define COLOR_OK 0x40FF80u /* banner */
+
+#define QUEUE_LINES 160
+#define QUEUE_LEN   100
+
+static volatile uint32_t *gFb;
+static unsigned gWidth = FB_W, gHeight = FB_H, gRowBytes = FB_ROW;
+static volatile int gActive;
+static unsigned gCol, gRow;          /* cell cursor */
+static char gQueue[QUEUE_LINES][QUEUE_LEN];
+static unsigned gQueueLines, gQueueCol;
+static volatile unsigned gMapTried;
+
+static void
+bp_copy(char *dst, const char *src, unsigned cap)
+{
+	unsigned i = 0;
+	while (i + 1 < cap && src[i]) { dst[i] = src[i]; i++; }
+	dst[i] = 0;
+}
+
+static void
+bp_puts(char *dst, unsigned cap, unsigned *pos, const char *s)
+{
+	while (*s && *pos + 1 < cap) dst[(*pos)++] = *s++;
+}
+
+static void
+bp_put_hex(char *dst, unsigned cap, unsigned *pos, uint64_t v, int width)
+{
+	static const char digits[] = "0123456789abcdef";
+	int i;
+	for (i = width - 1; i >= 0; i--) {
+		if (*pos + 1 < cap) dst[(*pos)++] = digits[(v >> (4 * i)) & 0xF];
+	}
+}
+
+static void
+bp_put_dec(char *dst, unsigned cap, unsigned *pos, uint64_t v)
+{
+	char tmp[21];
+	int n = 0;
+	if (v == 0) tmp[n++] = '0';
+	while (v) { tmp[n++] = (char)('0' + (v % 10)); v /= 10; }
+	while (n && *pos + 1 < cap) dst[(*pos)++] = tmp[--n];
+}
+
+/* Queue an entry before the framebuffer exists. */
+static void
+bp_queue(const char *line)
+{
+	unsigned pos = 0;
+	if (gQueueLines >= QUEUE_LINES) {
+		/* Circular overwrite, keeping the newest entries. */
+		unsigned i;
+		for (i = 1; i < QUEUE_LINES; i++) bp_copy(gQueue[i - 1], gQueue[i], QUEUE_LEN);
+		gQueueLines = QUEUE_LINES - 1;
+	}
+	bp_puts(gQueue[gQueueLines], QUEUE_LEN, &pos, line);
+	gQueue[gQueueLines][pos] = 0;
+	gQueueLines++;
+	gQueueCol = 0;
+}
+
+/* Row-major paint; kept branch-cheap. */
+static void
+bp_draw_cell(unsigned x0, unsigned y0, unsigned char ch, unsigned color)
+{
+	unsigned row, col, sy, sx;
+	for (row = 0; row < GLYPH_H; row++) {
+		unsigned char bits = iso_font[(unsigned)ch * GLYPH_H + row];
+		if (!bits) continue;
+		for (col = 0; col < GLYPH_W; col++) {
+			if (!(bits & (0x80 >> col))) continue;
+			for (sy = 0; sy < SCALE; sy++) {
+				uintptr_t p = (uintptr_t)x0 + (col * SCALE) * 4;
+				volatile uint32_t *line;
+				for (sx = 0; sx < SCALE; sx++) {
+					line = (volatile uint32_t *)((uintptr_t)gFb +
+					    (uintptr_t)(y0 + row * SCALE + sy) * gRowBytes + p + (uintptr_t)sx * 4);
+					*line = color;
+				}
+			}
+		}
+	}
+}
+
+static void
+bp_fill_row_band(unsigned y0, unsigned height)
+{
+	unsigned y, x;
+	for (y = 0; y < height; y++) {
+		volatile uint32_t *line = (volatile uint32_t *)((uintptr_t)gFb + (uintptr_t)(y0 + y) * gRowBytes);
+		for (x = 0; x < gWidth; x++) line[x] = COLOR_BG;
+	}
+	__builtin_arm_dsb(3);
+}
+
+static void
+bp_newline(void)
+{
+	gCol = 0;
+	gRow++;
+	if (gRow * GLYPH_H * SCALE >= gHeight) {
+		gRow = 0; /* wrap over the top instead of a 16MB scroll copy */
+		if (gFb) bp_fill_row_band(0, gHeight);
+	}
+}
+
+static void
+bp_draw_text(const char *s, unsigned color)
+{
+	unsigned x, y;
+	if (!gActive || !gFb) return;
+	for (; *s; s++) {
+		char c = *s;
+		if (c == '\n') { bp_newline(); continue; }
+		if (c < 0x20 || c == 0x7F) c = '.';
+		x = gCol * GLYPH_W * SCALE;
+		y = gRow * GLYPH_H * SCALE;
+		if (x + GLYPH_W * SCALE >= gWidth) bp_newline();
+		x = gCol * GLYPH_W * SCALE;
+		y = gRow * GLYPH_H * SCALE;
+		bp_draw_cell(x, y, (unsigned char)c, color);
+		gCol++;
+	}
+	__builtin_arm_dsb(3);
+}
+
+static void
+bp_line(const char *text, unsigned color)
+{
+	if (gActive) {
+		bp_draw_text(text, color);
+		bp_newline();
+	} else {
+		bp_queue(text);
+	}
+}
+
+static int
+bp_map_fb(void)
+{
+	vm_offset_t va;
+	if (gMapTried) return 0;
+	gMapTried = 1;
+	va = ml_io_map_unmappable((vm_offset_t)FB_PA, (vm_size_t)FB_SIZE, VM_WIMG_IO);
+	if (va == 0) return 0;
+	gFb = (volatile uint32_t *)va;
+	return 1;
+}
+
+static void
+bp_flush_queue(void)
+{
+	unsigned i;
+	unsigned lines = gQueueLines;
+	for (i = 0; i < lines; i++) { bp_draw_text(gQueue[i], COLOR_FG); bp_newline(); }
+	/* Re-queue nothing; the log is now live. */
+	gQueueLines = 0;
+	gQueueCol = 0;
+}
+
+void
+boot_progress_init(void)
+{
+	/* Runs in arm_init before VM exists: queue only. */
+	bp_queue("DAGU-BP init (queued, pre-VM)");
+}
+
+void
+boot_progress_start(void)
+{
+	if (gActive) return;
+	if (!bp_map_fb()) { bp_queue("DAGU-BP no fb map, silent"); return; }
+	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
+	bp_fill_row_band(0, gHeight);
+	gCol = 0; gRow = 0;
+	bp_draw_text("XNU DAGU BOOT PROGRESS\n", COLOR_OK);
+	bp_flush_queue();
+}
+
+int
+boot_progress_active(void)
+{
+	return __atomic_load_n(&gActive, __ATOMIC_ACQUIRE);
+}
+
+void
+boot_progress_bind(uintptr_t base, unsigned width, unsigned height,
+    unsigned rowbytes, unsigned depth)
+{
+	/*
+	 * video_console hands us its own view of the console framebuffer. Only
+	 * adopt a BGRX panel with a sane pitch; our own mapping stays otherwise.
+	 */
+	if (base == 0 || depth != 32 || width < 64 || height < 64 || rowbytes < width * 4) return;
+	if (!gActive) {
+		if (gFb) gFb = 0; /* VC remapped; drop any earlier attempt */
+	}
+	gWidth = width; gHeight = height; gRowBytes = rowbytes;
+	if (!gActive) {
+		gFb = (volatile uint32_t *)base;
+		__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
+		gCol = 0; gRow = 0;
+		bp_fill_row_band(0, gHeight);
+		bp_draw_text("XNU DAGU BOOT PROGRESS (bind)\n", COLOR_OK);
+		bp_flush_queue();
+	}
+}
+
+void
+boot_progress_putc(char c)
+{
+	if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
+		char *tail;
+		unsigned n;
+		if (c == '\n') { bp_queue(""); return; }
+		if (gQueueLines == 0) {
+			if (gQueueLines < QUEUE_LINES) { gQueue[gQueueLines][0] = 0; gQueueLines++; }
+		}
+		tail = gQueue[gQueueLines ? gQueueLines - 1 : 0];
+		for (n = 0; tail[n]; n++) ;
+		if (n + 1 < QUEUE_LEN) { tail[n] = c; tail[n + 1] = 0; }
+		return;
+	}
+	{
+		char ch = c;
+		if (ch < 0x20 || ch == 0x7F) ch = (ch == '\n') ? ch : '.';
+		if (ch == '\n') { bp_newline(); return; }
+		if (ch == '\r') { gCol = 0; return; }
+		if (gCol * GLYPH_W * SCALE + GLYPH_W * SCALE >= gWidth) bp_newline();
+		bp_draw_cell(gCol * GLYPH_W * SCALE, gRow * GLYPH_H * SCALE, (unsigned char)ch, COLOR_FG);
+		gCol++;
+	}
+}
+
+void
+boot_progress_stage(const char *msg)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	if (msg) bp_puts(buf, sizeof buf, &pos, msg);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_FG);
+}
+
+void
+boot_progress_process_stage(int pid, const char *name, const char *msg)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "proc ");
+	bp_puts(buf, sizeof buf, &pos, name ? name : "?");
+	bp_puts(buf, sizeof buf, &pos, "[");
+	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)(unsigned)pid);
+	bp_puts(buf, sizeof buf, &pos, "] ");
+	if (msg) bp_puts(buf, sizeof buf, &pos, msg);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_FG);
+}
+
+void
+boot_progress_irq(uint64_t esr, uint64_t elr, uint64_t far)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "!! SYNC esr ");
+	bp_put_hex(buf, sizeof buf, &pos, esr, 16);
+	bp_puts(buf, sizeof buf, &pos, " elr ");
+	bp_put_hex(buf, sizeof buf, &pos, elr, 16);
+	bp_puts(buf, sizeof buf, &pos, " far ");
+	bp_put_hex(buf, sizeof buf, &pos, far, 16);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_EX);
+}
+
+void
+boot_progress_user_abort(void *state, unsigned type, uint64_t esr)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	(void)state;
+	bp_puts(buf, sizeof buf, &pos, "!! USERABORT t");
+	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)type);
+	bp_puts(buf, sizeof buf, &pos, " esr ");
+	bp_put_hex(buf, sizeof buf, &pos, esr, 16);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_EX);
+}
+
+void
+boot_progress_user_breakpoint(void *state, unsigned type)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	(void)state;
+	bp_puts(buf, sizeof buf, &pos, "UBP t");
+	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)type);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_FG);
+}
+
+void
+boot_progress_exit(int code, const char *name, int signal, unsigned status, uint64_t when)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	(void)when;
+	bp_puts(buf, sizeof buf, &pos, "exit ");
+	bp_puts(buf, sizeof buf, &pos, name ? name : "?");
+	bp_puts(buf, sizeof buf, &pos, " code ");
+	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)(unsigned)code);
+	bp_puts(buf, sizeof buf, &pos, " sig ");
+	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)(unsigned)signal);
+	bp_puts(buf, sizeof buf, &pos, " st ");
+	bp_put_hex(buf, sizeof buf, &pos, status, 8);
+	buf[pos] = 0;
+	bp_line(buf, COLOR_FG);
+}
+
+void
+boot_progress_critical_exit(int pid, char *text, unsigned long capacity)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "CRIT ");
+	if (text && capacity) bp_puts(buf, sizeof buf, &pos, text);
+	(void)pid;
+	buf[pos] = 0;
+	bp_line(buf, COLOR_EX);
+}
+
+void
+boot_progress_poll(void)
+{
+	/* Nothing periodic to do in the self-contained renderer. */
+}
