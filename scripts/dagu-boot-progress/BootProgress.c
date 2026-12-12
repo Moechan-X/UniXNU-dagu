@@ -2,30 +2,38 @@
 /*
  * dagu bring-up boot-progress diagnostic (self-contained).
  *
- * No legacy-GOP display personality: the only kernel services used are
- * ml_io_map_unmappable() and a read of virtual_space_start. Everything the
- * panel needs is painted by this file, from its own glyph table, under its
- * own lock. If preparation fails the file goes silent and every entry point
- * reduces to bounded BSS stores, so the diagnostic can never crash the boot
- * it observes.
+ * No legacy-GOP display personality, no io_map(), no kernel service at all.
+ * The panel is the identity mapping that start.s puts in the bootstrap page
+ * tables (dagu-bootpt-fb.patch), painted from this file's own glyph table
+ * under its own lock. When that view is out of reach a line waits in a BSS
+ * queue; nothing here can fault the boot it observes.
  *
  * Framebuffer facts (inputs/board-facts-dagu.md): Xiaomi ABL scanout,
  * 1600x2560, BGRX8, pitch 1600*4, Display Reserved 0x9C000000+0x2300000.
  *
- * Mapping life cycle (bp11, learned the hard way):
- *  - start.s (dagu-bootpt-fb.patch) identity-maps the panel into the boot
- *    page tables as Normal non-cacheable, so the earliest C code paints at
- *    PA == VA. The stock block template is Write-Back: pixels stayed dirty in
- *    the data cache and scanout never saw them (the "dashed text" of
- *    bp6..bp10).
- *  - arm_vm_init() then switches TTBR0 off the bootstrap tables. From that
- *    instruction on the identity address is a translation fault: every hook
- *    that touched it killed the kernel. So the identity view is tied to the
- *    TTBR0 root it was created under, checked by register compare only, and
- *    dropped the moment that root is gone. The next stage hook re-maps with
- *    io_map(), legal once pmap_bootstrap() has set virtual_space_start.
- *  - A death inside arm_vm_init() (no legal mapping exists yet) is painted
- *    by borrowing the bootstrap tables for the duration of the paint.
+ * The view, learned the hard way:
+ *  - The stock bootstrap block template is Write-Back cacheable: pixels left
+ *    dirty in the data cache never reached scanout (the "dashed text" of
+ *    bp6..bp10). dagu-bootpt-fb.patch repaints the panel blocks as Normal
+ *    non-cacheable, the attribute XNU's own console uses.
+ *  - arm_vm_init() moves TTBR0 off the bootstrap tables; from then on the
+ *    identity address is a translation fault. bp5..bp10 kept using it, so
+ *    every hook after the switch killed the kernel.
+ *  - bp11 re-mapped the panel with io_map() once arm_vm_init() had returned.
+ *    It asked for the whole Display Reserved window (35MB); arm_vm_init()
+ *    builds L3 tables above virtual_space_start for 12MB + one framebuffer
+ *    and pmap_map_bd() panics at the first page without one ("pmap_map_bd").
+ *    That panic was the bp11 death, at the very hook meant to report the
+ *    hand-off.
+ *
+ * So bp12 maps nothing. The bootstrap tables are part of the kernel image
+ * for good, and a paint that finds TTBR0 on some other root borrows them:
+ * switch, paint, switch back, with a TLB flush on each side. TTBR0 only
+ * serves user addresses and a paint never touches one, so the same path is
+ * legal at any time on any CPU: the first C instruction, the tail of
+ * arm_vm_init(), kernel threads, user threads, exception handlers. The
+ * tables are walked before every paint, and only a mapping that is there is
+ * ever painted through.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -42,21 +50,15 @@
 #define CELL_H (GLYPH_H * SCALE)
 
 #define FB_PA   0x9C000000ULL
-#define FB_SIZE 0x02300000ULL
 #define FB_W    1600u
 #define FB_H    2560u
 #define FB_ROW  (1600u * 4u)
-
-#ifndef VM_WIMG_WCOMB
-#define VM_WIMG_WCOMB 6 /* osfmk/arm/memory_types.h: Normal, non-cacheable */
-#endif
-
-/* Set by pmap_bootstrap() inside arm_vm_init(): non-zero means io_map() may take its booter branch. */
-extern vm_offset_t virtual_space_start;
+#define FB_SIZE ((unsigned long)FB_H * FB_ROW) /* the scanned-out picture; the host harness buffer */
 
 /*
  * Register access. The host smoke harness (BP_HOST_TEST) supplies stand-ins
- * so the TTBR0 hand-off can be walked on x86; a plain host build reads zero.
+ * so the TTBR0 life cycle can be walked on x86; a plain host build reads
+ * zero, which never walks (no table is ever dereferenced there).
  */
 #if defined(BP_HOST_TEST)
 extern uint64_t bp_host_tcr, bp_host_ttbr0;
@@ -226,25 +228,24 @@ bp_mb_note(uint64_t esr, uint64_t elr, uint64_t far)
 #define QUEUE_LINES 160
 #define QUEUE_LEN   100
 
-static volatile uint32_t *gFb;
+static volatile uint32_t *gFb; /* identity address of the panel, during a paint */
 static unsigned gWidth = FB_W, gHeight = FB_H, gRowBytes = FB_ROW;
-static volatile int gActive; /* the hooks may paint */
+static volatile int gActive; /* init() ran: console characters come to the transcript */
 static volatile int gDead;   /* death certificate painted: the panel is frozen */
 static unsigned gCol, gRow;  /* cell cursor */
 static int gWrapped;         /* the log has wrapped past the last row */
 static char gQueue[QUEUE_LINES][QUEUE_LEN];
 static unsigned gQueueLines;
 
-enum { BP_MAP_NONE = 0, BP_MAP_IDENTITY = 1, BP_MAP_IO = 2 };
-
 #define BP_TTBR_BADDR 0x0000FFFFFFFFF000ULL
 
-static unsigned gMapKind;
-static uint64_t gBootTtep;     /* TTBR0 root the identity view lives under */
-static volatile int gDropped;  /* identity view lost: re-map at the next stage hook */
-static unsigned gMapTried;
-static int gFramed;
-static unsigned gIrqs; /* interrupts seen by sleh_irq since init */
+static uint64_t gBootTtep;   /* TTBR0 root the identity view lives under */
+static int gFramed;          /* the panel has its frame */
+static uint64_t gBorrowSavedTtbr;
+static unsigned gBorrows;    /* paints on a borrowed view */
+static unsigned gViewFails;  /* paints that found no view */
+static unsigned gIrqs;       /* interrupts seen by sleh_irq since init */
+static unsigned gFaults;     /* synchronous exceptions logged */
 
 static void
 bp_copy(char *dst, const char *src, unsigned cap)
@@ -292,25 +293,6 @@ bp_put_dec(char *dst, unsigned cap, unsigned *pos, uint64_t v)
 	while (n && *pos + 1 < cap) {
 		dst[(*pos)++] = tmp[--n];
 	}
-}
-
-/* Queue a line for the first (or next) moment the panel is paintable. */
-static void
-bp_queue(const char *line)
-{
-	unsigned pos = 0;
-	if (gQueueLines >= QUEUE_LINES) {
-		/* Circular overwrite, keeping the newest entries. */
-		unsigned i;
-		for (i = 1; i < QUEUE_LINES; i++) {
-			bp_copy(gQueue[i - 1], gQueue[i], QUEUE_LEN);
-		}
-		gQueueLines = QUEUE_LINES - 1;
-	}
-	bp_puts(gQueue[gQueueLines], QUEUE_LEN, &pos, line);
-	gQueue[gQueueLines][pos] = 0;
-	gQueueLines++;
-	bp_mb_line(line);
 }
 
 /*
@@ -496,10 +478,9 @@ bp_echo(const char *text)
 }
 
 /*
- * The identity view is the only one that could ever be cacheable (it is
- * non-cacheable since bp11, but the stock bootstrap block template is
- * Write-Back): push those rows to the point of coherency so scanout sees
- * them. No-op for the io_map view, which is device-class memory.
+ * The bootstrap view is Normal non-cacheable since bp11, but the stock block
+ * template it was made from is Write-Back: push the painted rows to the
+ * point of coherency so scanout sees them whatever the blocks say.
  */
 static void
 bp_clean(unsigned y0, unsigned nrows)
@@ -507,9 +488,6 @@ bp_clean(unsigned y0, unsigned nrows)
 #if defined(__aarch64__)
 	uintptr_t va, end;
 	uint64_t line;
-	if (gMapKind != BP_MAP_IDENTITY) {
-		return;
-	}
 	line = 4ULL << ((__builtin_arm_rsr64("ctr_el0") >> 16) & 0xFu);
 	va = ((uintptr_t)gFb + (uintptr_t)y0 * gRowBytes) & ~(line - 1);
 	end = (uintptr_t)gFb + (uintptr_t)(y0 + nrows) * gRowBytes;
@@ -522,8 +500,6 @@ bp_clean(unsigned y0, unsigned nrows)
 	(void)nrows;
 #endif
 }
-
-/* ---- mapping life cycle ---- */
 
 /*
  * Read-only walk of the bootstrap tables looking for the panel's identity
@@ -584,81 +560,103 @@ bp_walk_identity(uintptr_t pa)
 	return 0;
 }
 
-static int
-bp_identity_live(void)
-{
-	return gMapKind == BP_MAP_IDENTITY && (BP_TTBR0_GET() & BP_TTBR_BADDR) == gBootTtep;
-}
+/* ---- the view ---- */
 
 /*
- * Call before anything dereferences gFb. Register compare only, so it can
- * never fault: once arm_vm_init() has moved TTBR0 off the bootstrap tables
- * the identity address is a translation fault.
+ * Make the panel addressable for one paint. The caller holds the lock.
+ *  BP_VIEW_LIVE      TTBR0 is still the bootstrap root: the identity view is
+ *                    current.
+ *  BP_VIEW_BORROWED  it is not (arm_vm_init() moved it, or a user pmap is
+ *                    loaded): the bootstrap tables were switched in for this
+ *                    paint and the caller hands them back with
+ *                    bp_view_leave().
+ *  BP_VIEW_NONE      no view: the walk failed, or init() never ran. Nothing
+ *                    may be painted.
+ * The tables are walked every time, so a view is only ever reported for a
+ * mapping that is there.
  */
+enum { BP_VIEW_NONE = -1, BP_VIEW_LIVE = 0, BP_VIEW_BORROWED = 1 };
+
 static int
-bp_fb_ready(void)
+bp_view_enter(void)
 {
-	if (gMapKind == BP_MAP_IDENTITY && !bp_identity_live()) {
-		gFb = 0;
-		gMapKind = BP_MAP_NONE;
-		__atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
-		__atomic_store_n(&gDropped, 1, __ATOMIC_RELEASE);
-		bp_mb_line("!! bootstrap tables gone: identity view dropped");
-		return 0;
+	uint64_t cur;
+	if (gBootTtep == 0) {
+		return BP_VIEW_NONE;
 	}
-	return gFb != 0;
+	cur = BP_TTBR0_GET();
+	if ((cur & BP_TTBR_BADDR) != gBootTtep) {
+		BP_TTBR0_SET(gBootTtep);
+		bp_mmu_barrier();
+	}
+	if (!bp_walk_identity((uintptr_t)FB_PA)) {
+		if ((cur & BP_TTBR_BADDR) != gBootTtep) {
+			BP_TTBR0_SET(cur);
+			bp_mmu_barrier();
+		}
+		return BP_VIEW_NONE;
+	}
+	gFb = (volatile uint32_t *)(uintptr_t)FB_PA;
+	if ((cur & BP_TTBR_BADDR) == gBootTtep) {
+		return BP_VIEW_LIVE;
+	}
+	gBorrowSavedTtbr = cur;
+	return BP_VIEW_BORROWED;
 }
 
-/*
- * io_map() takes its booter branch (virtual_space_start + pmap_map_bd, no
- * kmem dependency) while startup_phase < STARTUP_SUB_KMEM, and needs
- * pmap_bootstrap() to have run. Before that the only view is the bootstrap
- * identity mapping. Two io_map attempts at most, to stay side-effect free.
- */
-static int
-bp_map_fb(int allow_iomap)
+static void
+bp_view_leave(int view)
 {
-	vm_offset_t va;
-	if (gFb != 0 && gMapKind != BP_MAP_NONE) {
-		return 1;
+	if (view == BP_VIEW_BORROWED) {
+		BP_TTBR0_SET(gBorrowSavedTtbr);
+		bp_mmu_barrier();
 	}
-	if ((BP_TTBR0_GET() & BP_TTBR_BADDR) == gBootTtep && bp_walk_identity((uintptr_t)FB_PA)) {
-		gFb = (volatile uint32_t *)(uintptr_t)FB_PA;
-		gMapKind = BP_MAP_IDENTITY;
-		return 1;
-	}
-	if (!allow_iomap || gMapTried >= 2 || virtual_space_start == 0) {
-		return 0;
-	}
-	gMapTried++;
-	va = ml_io_map_unmappable((vm_offset_t)FB_PA, (vm_size_t)FB_SIZE, VM_WIMG_WCOMB);
-	if (va == 0) {
-		bp_mb_line("!! io_map returned 0");
-		return 0;
-	}
-	gFb = (volatile uint32_t *)va;
-	gMapKind = BP_MAP_IO;
-	return 1;
+	/* The address means something only between enter and leave. */
+	gFb = 0;
 }
 
 /* ---- painting ---- */
 
-/* One log line plus its echo. Caller holds nothing; the lock is taken here. */
+/* A line that could not go up when it was made. */
 static void
-bp_line(const char *text, unsigned color)
+bp_queue(const char *line)
 {
-	unsigned row0, rows;
-	if (gDead) {
+	unsigned pos = 0;
+	if (gQueueLines >= QUEUE_LINES) {
+		/* Circular overwrite, keeping the newest entries. */
+		unsigned i;
+		for (i = 1; i < QUEUE_LINES; i++) {
+			bp_copy(gQueue[i - 1], gQueue[i], QUEUE_LEN);
+		}
+		gQueueLines = QUEUE_LINES - 1;
+	}
+	bp_puts(gQueue[gQueueLines], QUEUE_LEN, &pos, line);
+	gQueue[gQueueLines][pos] = 0;
+	gQueueLines++;
+}
+
+/* Caller holds the lock and the view. The first paint on the panel. */
+static void
+bp_frame_locked(void)
+{
+	if (gFramed) {
 		return;
 	}
-	if (!bp_fb_ready()) {
-		bp_queue(text);
-		return;
-	}
-	row0 = gRow;
-	if (!bp_acquire(BP_SPINS)) {
-		return;
-	}
+	bp_fill_rows(0, gHeight);
+	gCol = 0;
+	gRow = 0;
+	gWrapped = 0;
+	bp_draw_text("XNU DAGU BOOT PROGRESS\n", COLOR_OK);
+	gRow = FIRST_ROW;
+	bp_clean(0, gHeight);
+	gFramed = 1;
+}
+
+/* Caller holds the lock and the view. One row at the cursor, and its echo. */
+static void
+bp_row_locked(const char *text, unsigned color)
+{
+	unsigned row0 = gRow, rows;
 	if (gWrapped) {
 		/* stale text of an older lap in this row and in the row after ours */
 		bp_fill_rows(gRow * CELL_H, CELL_H);
@@ -672,22 +670,23 @@ bp_line(const char *text, unsigned color)
 	bp_clean(row0 * CELL_H, rows * CELL_H);
 	bp_echo(text);
 	bp_clean(ECHO_Y, ECHO_H);
-	bp_release();
 }
 
+/* Caller holds the lock and the view. The lines that had to wait. */
 static void
-bp_flush_queue(void)
+bp_flush_locked(void)
 {
 	unsigned i, lines = gQueueLines;
+	char last[QUEUE_LEN];
 	if (lines == 0) {
 		return;
 	}
-	/* Detach first: a line queued meanwhile waits for the next flush. */
 	gQueueLines = 0;
-	if (!bp_acquire(BP_SPINS)) {
-		return;
-	}
+	bp_copy(last, gQueue[lines - 1], QUEUE_LEN);
 	for (i = 0; i < lines; i++) {
+		if (gWrapped) {
+			bp_fill_rows(gRow * CELL_H, CELL_H);
+		}
 		bp_draw_text(gQueue[i], COLOR_FG);
 		bp_newline();
 	}
@@ -695,201 +694,167 @@ bp_flush_queue(void)
 		bp_fill_rows(gRow * CELL_H, CELL_H);
 	}
 	bp_clean(0, gHeight);
-	bp_echo(gQueue[lines - 1]);
-	bp_release();
+	bp_echo(last);
+	bp_clean(ECHO_Y, ECHO_H);
 }
 
 /*
- * Make the panel paintable and paint anything queued meanwhile. The first
- * success paints the frame (banner, log from row 1); a later success follows
- * a dropped identity view and continues the log.
+ * Paint what is waiting, then `text` (NULL: nothing). The first paint that
+ * finds TTBR0 off the bootstrap root says so, and the first paint after a
+ * stretch without a view says how long it lasted: both explain a gap in the
+ * log that would otherwise be silent.
  */
-static int
-bp_bring_up(const char *tag, int allow_iomap)
+static void
+bp_paint_locked(const char *text, unsigned color, int view)
 {
-	if (gDead) {
-		return 0;
-	}
-	if (!bp_fb_ready() && !bp_map_fb(allow_iomap)) {
-		return 0;
-	}
-	if (gMapKind == BP_MAP_NONE) {
-		return 0;
-	}
-	if (!gFramed) {
-		if (!bp_acquire(BP_SPINS)) {
-			return 0;
+	char note[QUEUE_LEN];
+	unsigned pos = 0, i;
+	const char *tags[2];
+	unsigned ntags = 0;
+	if (view == BP_VIEW_BORROWED) {
+		if (!gBorrows) {
+			tags[ntags++] = "VM: bootstrap tables borrowed";
 		}
-		bp_fill_rows(0, gHeight);
-		gCol = 0;
-		gRow = 0;
-		gWrapped = 0;
-		bp_draw_text("XNU DAGU BOOT PROGRESS\n", COLOR_OK);
-		gRow = FIRST_ROW;
-		bp_clean(0, gHeight);
-		gFramed = 1;
+		gBorrows++;
+	}
+	if (gViewFails) {
+		bp_puts(note, sizeof note, &pos, "VM: back on a view after ");
+		bp_put_dec(note, sizeof note, &pos, gViewFails);
+		bp_puts(note, sizeof note, &pos, " missed paints");
+		note[pos] = 0;
+		tags[ntags++] = note;
+		gViewFails = 0;
+	}
+	bp_frame_locked();
+	bp_flush_locked();
+	for (i = 0; i < ntags; i++) {
+		bp_row_locked(tags[i], COLOR_OK);
+	}
+	if (text) {
+		bp_row_locked(text, color);
+	}
+}
+
+/*
+ * A line that cannot go up now - the lock is held, or there is no view -
+ * waits in the queue and goes up ahead of the next line that can.
+ */
+static void
+bp_paint(const char *text, unsigned color, unsigned spins)
+{
+	int view;
+	if (gDead) {
+		return;
+	}
+	if (!bp_acquire(spins)) {
+		if (text) {
+			bp_queue(text);
+		}
+		return;
+	}
+	view = bp_view_enter();
+	if (view == BP_VIEW_NONE) {
 		bp_release();
+		gViewFails++;
+		if (text) {
+			bp_queue(text);
+		}
+		return;
 	}
-	__atomic_store_n(&gDropped, 0, __ATOMIC_RELEASE);
-	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
-	if (tag && tag[0]) {
-		bp_line(tag, COLOR_OK);
-	}
-	bp_flush_queue();
-	return 1;
+	bp_paint_locked(text, color, view);
+	bp_view_leave(view);
+	bp_release();
+}
+
+/* A log line: in the transcript once, then on the panel when it can. */
+static void
+bp_line_n(const char *text, unsigned color, unsigned spins)
+{
+	bp_mb_line(text);
+	bp_paint(text, color, spins);
+}
+
+static void
+bp_line(const char *text, unsigned color)
+{
+	bp_line_n(text, color, BP_SPINS);
 }
 
 /*
  * Death certificate. Freezes the panel, then paints one line at a fixed row
  * near the top (the top of the log is the least valuable screen estate) and
- * echoes it in the giant band. Up to four lines: a kernel abort, then the
- * panic header and message the panic path adds afterwards.
+ * echoes it in the giant band. Up to six lines: the raw panic string and the
+ * caller, a kernel abort (two), then the panic header and formatted message
+ * the panic path adds afterwards.
  */
-#define DEATH_LINES 4u
+#define DEATH_LINES 6u
 
 static int gDeathBusy;
 static unsigned gDeathLines;
-static uint64_t gDeathSavedTtbr;
-
-/*
- * Make gFb dereferenceable for a certificate. Returns 1 when the caller must
- * call bp_death_unmap(): that is a death inside arm_vm_init(), where no
- * legal mapping exists yet, painted by borrowing the bootstrap tables for
- * the duration. Returns -1 when nothing can be painted.
- */
-static int
-bp_death_map(void)
-{
-	uint64_t cur;
-	if (gFb != 0 && gMapKind != BP_MAP_NONE) {
-		(void)bp_fb_ready();
-		if (gFb != 0) {
-			return 0;
-		}
-	}
-	if (gBootTtep == 0) {
-		return -1;
-	}
-	cur = BP_TTBR0_GET();
-	BP_TTBR0_SET(gBootTtep);
-	bp_mmu_barrier();
-	if (bp_walk_identity((uintptr_t)FB_PA)) {
-		gDeathSavedTtbr = cur;
-		gFb = (volatile uint32_t *)(uintptr_t)FB_PA;
-		gMapKind = BP_MAP_IDENTITY;
-		return 1;
-	}
-	BP_TTBR0_SET(cur);
-	bp_mmu_barrier();
-	return -1;
-}
-
-static void
-bp_death_unmap(void)
-{
-	/* Put the kernel's own tables back so the panic path proceeds normally. */
-	BP_TTBR0_SET(gDeathSavedTtbr);
-	bp_mmu_barrier();
-	gFb = 0;
-	gMapKind = BP_MAP_NONE;
-	__atomic_store_n(&gDropped, 1, __ATOMIC_RELEASE);
-}
 
 static void
 bp_death_line(const char *text, unsigned color)
 {
-	int borrowed;
+	int view;
 	if (gDeathBusy || gDeathLines >= DEATH_LINES) {
 		return;
 	}
 	gDeathBusy = 1;
-	/* Stop every other painter before touching anything. */
-	__atomic_store_n(&gActive, 0, __ATOMIC_RELEASE);
-	borrowed = bp_death_map();
-	if (borrowed >= 0) {
-		/*
-		 * The lock may be held by the very context that just died in a
-		 * paint; a certificate outranks a stroke that will never finish.
-		 */
-		__atomic_store_n(&gBusy, 0, __ATOMIC_RELEASE);
-		if (bp_acquire(BP_DEATH_SPINS)) {
+	/*
+	 * The lock may be held by the very context that just died in a paint;
+	 * a certificate outranks a stroke that will never finish.
+	 */
+	__atomic_store_n(&gBusy, 0, __ATOMIC_RELEASE);
+	if (bp_acquire(BP_DEATH_SPINS)) {
+		view = bp_view_enter();
+		if (view != BP_VIEW_NONE) {
 			gCol = 0;
 			gRow = FIRST_ROW + gDeathLines;
+			/* the log line that was here is stale under a shorter certificate */
+			bp_fill_rows(gRow * CELL_H, CELL_H);
 			bp_draw_text(text, color);
 			bp_clean(gRow * CELL_H, CELL_H);
 			bp_echo(text);
 			bp_clean(ECHO_Y, ECHO_H);
-			bp_release();
+			bp_view_leave(view);
+			gDeathLines++;
+			__atomic_store_n(&gDead, 1, __ATOMIC_RELEASE);
 		}
-		gDeathLines++;
-		__atomic_store_n(&gDead, 1, __ATOMIC_RELEASE);
-	}
-	if (borrowed > 0) {
-		bp_death_unmap();
+		bp_release();
 	}
 	gDeathBusy = 0;
 }
 
 /* ---- kernel hooks ---- */
 
-/*
- * Resume painting. The identity view can only be lost by arm_vm_init(), so
- * every hook that runs after the drop is past pmap_bootstrap() and io_map()
- * is legal there; before the first mapping only the bootstrap tables can
- * help and io_map() would panic.
- */
-static int
-bp_resume(void)
-{
-	char buf[QUEUE_LEN];
-	unsigned pos = 0;
-	if (gDead) {
-		return 0;
-	}
-	if (__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
-		return 1;
-	}
-	if (!__atomic_load_n(&gDropped, __ATOMIC_ACQUIRE)) {
-		return bp_bring_up(NULL, 0);
-	}
-	if (!bp_bring_up(NULL, 1)) {
-		return 0;
-	}
-	bp_puts(buf, sizeof buf, &pos, "VM HANDOFF: io_map ");
-	bp_put_hex(buf, sizeof buf, &pos, (uint64_t)(uintptr_t)gFb, 16);
-	bp_puts(buf, sizeof buf, &pos, " irqs ");
-	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)gIrqs);
-	buf[pos] = 0;
-	bp_line(buf, COLOR_OK);
-	return 1;
-}
+/* pexpert/arm/pe_kprintf.c: NULL until the KPRINTF startup subsystem arms it */
+extern void (*PE_kputc)(char);
 
 void
 boot_progress_init(void)
 {
 	/*
-	 * arm_init.c, before arm_vm_init(): io_map() would hit pmap.c's
-	 * panic("pmap_map_bd") here, so only the bootstrap identity view is
-	 * tried. TTBR0 is by definition the bootstrap root at this point.
+	 * arm_init.c, first statement. TTBR0 is the bootstrap root here and the
+	 * panel is reachable through it.
 	 */
 	gBootTtep = BP_TTBR0_GET() & BP_TTBR_BADDR;
+	/*
+	 * consdebug_putc() calls PE_kputc after every character and the pointer
+	 * is NULL until PE_init_kprintf() arms it: a panic in between would
+	 * re-fault on the first line of its own log. Ours only stores the
+	 * character, which is what PE_init_kprintf() installs anyway.
+	 */
+	PE_kputc = boot_progress_putc;
 	bp_mb_reset();
+	__atomic_store_n(&gActive, 1, __ATOMIC_RELEASE);
 	bp_queue("DAGU-BP init");
-	(void)bp_bring_up(NULL, 0);
+	bp_paint(NULL, 0, BP_SPINS);
 }
 
 void
 boot_progress_start(void)
 {
-	/* kernel_bootstrap_thread: VM is up, io_map() is legal from here on. */
-	if (gDead) {
-		return;
-	}
-	(void)bp_fb_ready();
-	if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE) && !bp_bring_up(NULL, 1)) {
-		bp_queue("DAGU-BP start");
-		return;
-	}
+	/* kernel_bootstrap_thread */
 	bp_line("DAGU-BP start", COLOR_OK);
 }
 
@@ -905,18 +870,16 @@ boot_progress_bind(uintptr_t base, unsigned width, unsigned height,
     unsigned rowbytes, unsigned depth)
 {
 	/*
-	 * video_console.c after initialize_screen(): it owns its own mapping and
-	 * may release it again, so only the geometry is of interest, and the fact
-	 * that its io_map() succeeding proves ours is legal.
+	 * video_console.c after initialize_screen(): the kernel's own mapping of
+	 * the panel. This file never maps anything, so there is nothing to adopt
+	 * or to compare; the geometry has to match for the kernel console to be
+	 * looking at the same picture this file paints on.
 	 */
 	(void)base;
-	if (gDead || width != FB_W || height != FB_H || rowbytes != FB_ROW || depth != 32) {
-		return;
-	}
-	(void)bp_fb_ready();
-	if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
-		(void)bp_resume();
-	}
+	(void)width;
+	(void)height;
+	(void)rowbytes;
+	(void)depth;
 }
 
 void
@@ -937,71 +900,99 @@ boot_progress_putc(char c)
 void
 boot_progress_stage(const char *msg)
 {
-	char buf[QUEUE_LEN];
-	unsigned pos = 0;
-	if (gDead) {
-		return;
-	}
-	(void)bp_fb_ready(); /* may drop the identity view */
-	if (!__atomic_load_n(&gActive, __ATOMIC_ACQUIRE)) {
-		/* Off the air: keep the line, and show it (with the rest of the
-		 * queue) if this hook can bring the panel back. */
-		bp_queue(msg ? msg : "");
-		(void)bp_resume();
-		return;
-	}
-	bp_mb_line(msg ? msg : "");
-	if (msg) {
-		bp_puts(buf, sizeof buf, &pos, msg);
-	}
-	buf[pos] = 0;
-	bp_line(buf, COLOR_FG);
-}
-
-void
-boot_progress_process_stage(int pid, const char *name, const char *msg)
-{
-	char buf[QUEUE_LEN];
-	unsigned pos = 0;
-	if (gDead) {
-		return;
-	}
-	bp_puts(buf, sizeof buf, &pos, "proc ");
-	bp_puts(buf, sizeof buf, &pos, name ? name : "?");
-	bp_puts(buf, sizeof buf, &pos, "[");
-	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)(unsigned)pid);
-	bp_puts(buf, sizeof buf, &pos, "] ");
-	if (msg) {
-		bp_puts(buf, sizeof buf, &pos, msg);
-	}
-	buf[pos] = 0;
-	bp_line(buf, COLOR_FG);
+	bp_line(msg ? msg : "", COLOR_FG);
 }
 
 /*
- * Kernel-mode synchronous abort (the handle_kernel_abort funnel in sleh.c).
- * During the bring-up window this is the single most likely death site.
- * Fault address first: it names what was touched.
+ * sleh_synchronous[_sp1], kernel mode only, the first few. A synchronous
+ * exception is not a death (the kernel recovers from copy faults), but one
+ * whose handling hangs or re-faults would look exactly like a hang in
+ * ordinary code, so its registers are logged as it is taken.
+ */
+#define BP_FAULT_LINES 4u
+#define BP_FAULT_SPINS 20000u
+
+void
+boot_progress_fault(uint32_t esr, uint64_t far, uint64_t pc, uint64_t cpsr)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos;
+	/* M[3:0] == 0 is EL0t: a user exception is nobody's death */
+	if (gDead || (cpsr & 0xFu) == 0 || gFaults >= BP_FAULT_LINES) {
+		return;
+	}
+	gFaults++;
+	pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "!! FAULT esr ");
+	bp_put_hex(buf, sizeof buf, &pos, (uint64_t)esr, 8);
+	bp_puts(buf, sizeof buf, &pos, " far ");
+	bp_put_hex(buf, sizeof buf, &pos, far, 16);
+	buf[pos] = 0;
+	bp_line_n(buf, COLOR_EX, BP_FAULT_SPINS);
+
+	pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "!! FAULT pc ");
+	bp_put_hex(buf, sizeof buf, &pos, pc, 16);
+	bp_puts(buf, sizeof buf, &pos, " ec ");
+	bp_put_hex(buf, sizeof buf, &pos, (uint64_t)(esr >> 26), 2);
+	buf[pos] = 0;
+	bp_line_n(buf, COLOR_EX, BP_FAULT_SPINS);
+}
+
+/*
+ * Where panic_trap_to_debugger() was called from, found in the frame-pointer
+ * chain: this frame -> panic_trap_to_debugger -> panic(), Assert() or
+ * panic_with_thread_kernel_state() (tail-calling panic, so no frame of its
+ * own) -> the code that gave up; [fp+8] of that last frame is the call site.
+ * Zero when the chain does not look like one.
+ */
+static uint64_t
+bp_panic_caller(void)
+{
+#if defined(__aarch64__) && !defined(BP_HOST_TEST)
+	uint64_t here, f1, f2;
+	here = (uint64_t)(uintptr_t)__builtin_frame_address(0);
+	f1 = *(uint64_t *)(uintptr_t)here;
+	if (f1 <= here || (f1 & 0xFu) || f1 - here > 0x400) {
+		return 0;
+	}
+	f2 = *(uint64_t *)(uintptr_t)f1;
+	if (f2 <= f1 || (f2 & 0xFu) || f2 - f1 > 0x400) {
+		return 0;
+	}
+	return *(uint64_t *)(uintptr_t)(f2 + 8);
+#else
+	return 0;
+#endif
+}
+
+/*
+ * panic_trap_to_debugger(), first instruction. The formatted message may
+ * never arrive, so the raw format string and the caller go up the moment the
+ * kernel gives up; boot_progress_panic() adds the formatted text when the
+ * path gets that far.
  */
 void
-boot_progress_kabort(uint32_t esr, uint64_t elr, uint64_t far)
+boot_progress_panic_begin(const char *format)
 {
 	char buf[QUEUE_LEN];
 	unsigned pos = 0;
-	bp_puts(buf, sizeof buf, &pos, "!! KABORT far ");
-	bp_put_hex(buf, sizeof buf, &pos, far, 16);
-	bp_puts(buf, sizeof buf, &pos, " esr ");
-	bp_put_hex(buf, sizeof buf, &pos, esr, 8);
+	uint64_t caller;
+	bp_puts(buf, sizeof buf, &pos, "!! PANIC ");
+	bp_puts(buf, sizeof buf, &pos, format ? format : "(null format)");
 	buf[pos] = 0;
 	bp_mb_line(buf);
-	bp_mb_note(esr, elr, far);
 	bp_death_line(buf, COLOR_EX);
 
-	pos = 0;
-	bp_puts(buf, sizeof buf, &pos, "!! KABORT pc ");
-	bp_put_hex(buf, sizeof buf, &pos, elr, 16);
-	buf[pos] = 0;
-	bp_death_line(buf, COLOR_EX);
+	caller = bp_panic_caller();
+	if (caller) {
+		pos = 0;
+		bp_puts(buf, sizeof buf, &pos, "!! PANIC from ");
+		bp_put_hex(buf, sizeof buf, &pos, caller, 16);
+		buf[pos] = 0;
+		bp_mb_line(buf);
+		bp_death_line(buf, COLOR_EX);
+	}
 }
 
 /*
@@ -1019,7 +1010,7 @@ boot_progress_panic(const char *format, char *log, unsigned long used)
 	unsigned pos, n = 0, half;
 	int b;
 
-	/* header: the last line of the log, "panic(cpu N caller 0x…): " */
+	/* header: the last line of the log, "panic(cpu N caller 0x...): " */
 	while (log && used > 0 && log[used - 1] == '\n') {
 		used--;
 	}
@@ -1073,13 +1064,38 @@ boot_progress_panic(const char *format, char *log, unsigned long used)
 	bp_death_line(msg ? msg : "(null panic string)", COLOR_EX);
 }
 
+/*
+ * Kernel-mode synchronous abort (the handle_kernel_abort funnel in sleh.c).
+ * Fault address first: it names what was touched.
+ */
+void
+boot_progress_kabort(uint32_t esr, uint64_t elr, uint64_t far)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "!! KABORT far ");
+	bp_put_hex(buf, sizeof buf, &pos, far, 16);
+	bp_puts(buf, sizeof buf, &pos, " esr ");
+	bp_put_hex(buf, sizeof buf, &pos, esr, 8);
+	buf[pos] = 0;
+	bp_mb_line(buf);
+	bp_mb_note(esr, elr, far);
+	bp_death_line(buf, COLOR_EX);
+
+	pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "!! KABORT pc ");
+	bp_put_hex(buf, sizeof buf, &pos, elr, 16);
+	buf[pos] = 0;
+	bp_death_line(buf, COLOR_EX);
+}
+
 void
 boot_progress_irq(uint64_t pc, uint64_t cpsr, uint64_t sp)
 {
 	(void)pc;
 	(void)cpsr;
 	(void)sp;
-	/* sleh_irq: an interrupt is not a stage. Counted for the VM HANDOFF line; never painted. */
+	/* sleh_irq: an interrupt is not a stage. Counted, never painted. */
 	__atomic_add_fetch(&gIrqs, 1u, __ATOMIC_RELAXED);
 }
 
@@ -1089,9 +1105,6 @@ boot_progress_user_abort(void *state, unsigned type, uint64_t esr)
 	char buf[QUEUE_LEN];
 	unsigned pos = 0;
 	(void)state;
-	if (gDead) {
-		return;
-	}
 	bp_puts(buf, sizeof buf, &pos, "!! USERABORT t");
 	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)type);
 	bp_puts(buf, sizeof buf, &pos, " esr ");
@@ -1106,9 +1119,6 @@ boot_progress_user_breakpoint(void *state, unsigned type)
 	char buf[QUEUE_LEN];
 	unsigned pos = 0;
 	(void)state;
-	if (gDead) {
-		return;
-	}
 	bp_puts(buf, sizeof buf, &pos, "UBP t");
 	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)type);
 	buf[pos] = 0;
@@ -1121,9 +1131,6 @@ boot_progress_exit(int code, const char *name, int signal, unsigned status, uint
 	char buf[QUEUE_LEN];
 	unsigned pos = 0;
 	(void)when;
-	if (gDead) {
-		return;
-	}
 	bp_puts(buf, sizeof buf, &pos, "exit ");
 	bp_puts(buf, sizeof buf, &pos, name ? name : "?");
 	bp_puts(buf, sizeof buf, &pos, " code ");
@@ -1142,9 +1149,6 @@ boot_progress_critical_exit(int pid, char *text, unsigned long capacity)
 	char buf[QUEUE_LEN];
 	unsigned pos = 0;
 	(void)pid;
-	if (gDead) {
-		return;
-	}
 	bp_puts(buf, sizeof buf, &pos, "!! CRITICAL EXIT ");
 	if (text && capacity) {
 		bp_puts(buf, sizeof buf, &pos, text);
