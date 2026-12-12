@@ -2,13 +2,13 @@
 
 English follows the Chinese section.
 
-这是小米平板 5 Pro 12.4（代号 **dagu**，中国区 Wi-Fi 机型 **22081281AC**）的 UniXNU **源码 / 移植骨架**，不是一份已经能启动或刷写的镜像。
+这是小米平板 5 Pro 12.4（代号 **dagu**，中国区 Wi-Fi 机型 **22081281AC**）的 UniXNU **移植仓库**。
 
-**当前状态：骨架 / 已收集公开输入 / 尚未启动。** 在 bootloader 解锁之前，本仓库不能用于刷写。官方绑定解锁目前关闭。本仓库不提供非官方解锁或刷写步骤。
+**当前状态：bootloader 已解锁 / 镜像由 GitHub Actions 构建 / 内核经 `fastboot boot` 反复启动，走到 arm_vm_init 末尾（屏上 boot-progress 诊断可读），尚未进入 iPadOS 用户态；未刷写任何分区。** 固件包在私有姊妹仓 `Moechan-X/uefi-dagu`。本仓库不提供刷写步骤；刷分区只在设备主人对每条命令单独确认后、由设备主人执行。
 
-This is a UniXNU **source / porting skeleton** for the Xiaomi Pad 5 Pro 12.4 (codename **dagu**, China-region Wi-Fi model **22081281AC**). It is not a bootable or flashable image.
+This is the UniXNU **porting repository** for the Xiaomi Pad 5 Pro 12.4 (codename **dagu**, China-region Wi-Fi model **22081281AC**).
 
-**Status: skeleton / public inputs collected / not booted.** This repository cannot be flashed until the bootloader is unlocked. Official bind/unlock is currently closed. This repository does not provide unofficial unlock or flashing instructions.
+**Status: bootloader unlocked / images built by the package workflow / the XNU kernel boots repeatedly through `fastboot boot` and reaches the end of arm_vm_init under an on-panel boot-progress diagnostic; iPadOS userspace is not reached and no partition has been flashed.** The Mu-Silicium firmware package lives in the private sibling repository `Moechan-X/uefi-dagu`. This repository ships no flashing instructions; partition writes happen one explicitly confirmed command at a time, on the device owner's side.
 
 ## Board
 
@@ -29,11 +29,11 @@ Format 2 layout, created from the official `UniXNU/examples/device` template, th
 
 ## Clone
 
-The published default branch and revision will be recorded after the initial push. Until then, from a sibling checkout of UniXNU:
+The published repository is `Moechan-X/UniXNU-dagu` (default branch `master`). From a sibling checkout of UniXNU:
 
 ```sh
 git clone https://github.com/UniXNU/UniXNU.git
-git clone https://github.com/wayyoungboy/UniXNU-dagu.git
+git clone https://github.com/Moechan-X/UniXNU-dagu.git
 cd UniXNU
 ./unixnu defconfig dagu_defconfig -D ../UniXNU-dagu
 ./unixnu fetch -D ../UniXNU-dagu
@@ -65,13 +65,15 @@ Filled from sources that were actually opened:
 - CPU map, PSCI, GICv3 and UFS / A650 register windows from that SoC include
 - `qcom,board-id = <51 0>` from the stock dagu overlay
 - Panel, touch, backlight, USB/DP, WLAN regulator overrides and battery/Kconfig inventory from the stock dagu DTS
+- DRAM of the target unit measured (8 GB SKU; `payload.dram_size` pinned for this unit only)
+- Userdata `first_lba` / `lba_bytes` from this unit's own fastboot ROM GPT
+- GOP framebuffer handoff measured on the panel (1600x2560, row 6400, base `0x9C000000`)
 
 Explicit TODOs (not guessed):
 
-- DRAM size / `payload.dram_size` for the target SKU (6 / 8 / 12 GB)
-- Userdata GPT `first_lba` / `last_lba` / `lba_bytes` (do not copy elish or enuma)
-- Reserved-memory / splash nodes, UniXNU boot-image header parameters
-- Firmware member names and SHA-256 values; a `uefi-dagu` package
+- Userdata `last_lba` from a live GPT read (`sgdisk -p`; do not copy elish or enuma)
+- UniXNU boot-image header parameters for a flashable layout (stock ABL rejects from-scratch v2/v3 headers)
+- Firmware member names and SHA-256 values in `proprietary-files.txt`
 - Whether an NT36523 touch SKU exists (Kconfig is on, no node in the opened dtsi)
 - Live `qcom,msm-id` revision on the target unit
 

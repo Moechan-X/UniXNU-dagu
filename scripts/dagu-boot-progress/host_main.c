@@ -189,6 +189,7 @@ scen_boot(void)
 	boot_progress_irq(1, 2, 3);
 	k = gIrqs;
 	CHECK(k == 2, "sleh_irq hook counts and does not paint (%u)", k);
+	boot_progress_process_stage(1, "launchd", "exec probe"); /* linked from kern_exec.c */
 	/* the console flood is transcript only */
 	for (k = 0; k < 4000; k++) {
 		boot_progress_putc((char)('a' + (k % 26)));
@@ -198,7 +199,7 @@ scen_boot(void)
 	}
 	boot_progress_bind((uintptr_t)0xdead0000ULL, FB_W, FB_H, FB_ROW, 32);
 	decode_all();
-	ROW(4, "");
+	ROW(4, "proc launchd[1] exec probe");
 	CHECK(gBorrows == 0, "nothing borrowed while TTBR0 is the bootstrap root (%u)", gBorrows);
 	CHECK(gViewFails == 0, "every paint found the view (%u misses)", gViewFails);
 #if defined(BP_HOST_TEST)
@@ -215,14 +216,14 @@ scen_boot(void)
 	fakeL2[224] = (0x8C000000ULL) | 1 | (1ULL << 10) | (1ULL << 6);
 	boot_progress_stage("bad leaf");
 	decode_all();
-	ROW(4, ""); /* not painted: the walk rejects a leaf that is not identity */
+	ROW(4, "proc launchd[1] exec probe"); /* bad leaf not painted: the walk rejects a leaf that is not identity */
 	CHECK(gViewFails == 1, "the miss is counted (%u)", gViewFails);
 	fakeL2[224] = FB_PA | 1 | (1ULL << 10) | (1ULL << 6);
 	boot_progress_stage("good again");
 	decode_all();
-	ROW(4, "bad leaf");
-	ROW(5, "VM: back on a view after 1 missed paints");
-	ROW(6, "good again");
+	ROW(5, "bad leaf");
+	ROW(6, "VM: back on a view after 1 missed paints");
+	ROW(7, "good again");
 	CHECK(gViewFails == 0, "the miss counter is spent (%u)", gViewFails);
 	CHECK(bp_host_ttbr0_writes == 0, "still no TTBR0 write (%u writes)", bp_host_ttbr0_writes);
 #endif

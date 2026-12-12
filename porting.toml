@@ -4,11 +4,11 @@ schema_version = 1
 name = "dagu"
 soc = "SM8250-AC"
 os_profile = "ipados-17.7.11-21H461"
-summary = "Source and porting skeleton for the Xiaomi Pad 5 Pro 12.4 (dagu, China-region Wi-Fi, 22081281AC). Inputs collected from public DTS, the device itself (bootloader unlocked) and a UEFIReader dump of the stock xbl.elf. Not booted to iPadOS yet; a Mu-Silicium based firmware package is under construction locally."
+summary = "Bring-up repository for the Xiaomi Pad 5 Pro 12.4 (dagu, China-region Wi-Fi, 22081281AC). Inputs from public DTS, the unit itself (bootloader unlocked) and a UEFIReader dump of the stock xbl.elf. The Mu-Silicium firmware package lives in the private sibling repository Moechan-X/uefi-dagu and images build on the official macOS GitHub runner. The XNU kernel boots on the unit repeatedly through fastboot boot and reaches the end of arm_vm_init under an on-panel boot-progress diagnostic; iPadOS userspace has not been reached yet and no partition has been flashed."
 
 [[area]]
 id = "configuration"
-status = "planned"
+status = "host-verified"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
 paths = ["board.toml", "feeds.toml", "configs/**", "porting.toml", ".github/**", ".gitignore", "local.toml.example"]
 inputs = [
@@ -42,22 +42,22 @@ completion = [
   "status --json shows the complete fragment and patch order, and every selected component has a record area.",
 ]
 limits = [
-  "This is a source skeleton produced on a Linux build box. It has not been host-verified with a full image build and has not been booted.",
-  "A uefi-dagu firmware repository does not exist yet.",
+  "The configuration resolves and feeds image builds; the board still has no booted iPadOS userspace, so the profile choice is verified against build inputs, not against a running OS.",
 ]
 next_action = [
-  "After publication, confirm the Porting record workflow on the default branch. A full image build remains macOS/firmware-blocked.",
+  "Keep feeds.toml pins reviewed when the core repository moves; the OS profile stays ipados-17.7.11-21H461 until the port needs a newer prelink.",
 ]
 evidence = [
   { kind = "source", reference = "https://unixnu.com/porting/device-repository", result = "Official format 2 layout, publication topic and array-replacement rules used for this skeleton." },
   { kind = "source", reference = "https://github.com/FFT-infra/UniXNU-sm8250-common/commit/166235ec2480ff0992627b7aafa15c65ce6b4efa", result = "Pinned SM8250 common commit used by nearby SM8250-AC community ports." },
   { kind = "source", reference = "https://github.com/hpadmx/UniXNU-elish", result = "Closest Wi-Fi family cousin (elish). Used for SoC/OS profile comparison only; board wiring was not copied." },
   { kind = "source", reference = "https://github.com/wh1stl3/UniXNU-enuma", result = "Closest format 2 SM8250-AC iPadOS 17 port structure. Used as a layout reference; unique enuma values were not copied." },
+  { kind = "host", reference = "unixnu.lock", command = "./unixnu defconfig dagu_defconfig -D ../UniXNU-dagu && ./unixnu fetch -D ../UniXNU-dagu && ./unixnu status --json -D ../UniXNU-dagu", revision = "99e3b6492ab56ee4d187855fd6512e704cdd0742", result = "arch/arm64, the pinned SoC feed, the iPadOS 17.7.11 profile and the dagu board resolve; the committed lock file records the exact revisions every CI build since uses." },
 ]
 
 [[area]]
 id = "firmware"
-status = "in-progress"
+status = "device-verified"
 components = []
 paths = ["proprietary-files.txt", "board.toml"]
 inputs = [
@@ -76,6 +76,7 @@ procedure = [
   "Do not assemble or flash a boot image until an official unlock is available and userdata/DRAM inputs are measured.",
 ]
 findings = [
+  "2026-12-11/12: the board firmware package (Moechan-X/uefi-dagu, private sibling of this repository) builds on the official macOS runner through this repository's package workflow, and the resulting images boot on the unit through fastboot boot: UEFI debug output, the UniXNU.app autostart countdown, the DarwinBoot handoff screen and a GOP framebuffer of 1600x2560 row 6400 32bpp reach XNU and are painted on. Nothing is flashed; the stock boot_a partition is untouched.",
   "Rinko-Studio BoardConfig.mk uses Android boot header version 3 and pagesize 4096 for the stock Linux kernel. That is not evidence for UniXNU's mkbootimg layout on this board.",
   "A splash reserved region was not present in the opened dagu overlay or dagu-sm8250.dtsi. elish numbers were not copied.",
   "2026-12-10: xbl.elf from the OS2.0.9.0 fastboot ROM identifies as BOOT.XF.3.2-00304-SM8250-2, the same platform build documented by the enuma port; its uefiplat.cfg lists UEFI FD 0x9FC00000+0x00300000, UEFI Stack 0x9FF90000+0x40000, Display Reserved 0x9C000000+0x2300000.",
@@ -88,14 +89,15 @@ completion = [
   "Every required firmware member is listed with a measured hash in proprietary-files.txt.",
 ]
 limits = [
-  "A local dagu firmware package (enuma-src working tree) exists and compiles BootShim; the full FD build and any device boot are in progress as of 2026-12-11. No firmware member SHA-256s are registered in proprietary-files.txt yet.",
-  "Bootloader is unlocked; only fastboot boot (one-shot) is used until the dual-system plan is ready.",
+  "The firmware package repository is private, so the FD itself has no public artifact; this repository carries the handoff contract (panel geometry, Display Reserved window) as measured from the images it builds.",
+  "No firmware member SHA-256s are registered in proprietary-files.txt yet. Bootloader is unlocked; only fastboot boot (one-shot) is used, no partition has been flashed.",
 ]
 next_action = [
-  "Create a dagu UEFI package only after the required firmware archive can be imported into .cache/firmware and hashed.",
+  "Register the required vendor firmware members with measured SHA-256 in proprietary-files.txt before any flashable release.",
 ]
 evidence = [
   { kind = "source", reference = "https://github.com/Rinko-Studio/android_device_xiaomi_dagu/blob/66695faea165da63e7a8eac781ea2241df06a6dd/BoardConfig.mk", result = "Stock Linux boot header version 3 is recorded; UniXNU boot image parameters remain TODO." },
+  { kind = "device", reference = "README.md", command = "fastboot boot boot-dagu-bp11.img (images built by the package workflow from the private Moechan-X/uefi-dagu checkout); panel photographed 2026-12-12", revision = "3779e30e735f8dd312df33298227a1841b76ce6d", result = "Firmware -> DarwinBoot -> XNU handoff observed on the unit's own panel with the documented 1600x2560 GOP mode; the panel identity mapping painted by the kernel proves the framebuffer address and pitch measured at handoff." },
 ]
 
 [[area]]
@@ -137,7 +139,7 @@ evidence = [
 
 [[area]]
 id = "memory"
-status = "in-progress"
+status = "host-verified"
 components = []
 paths = ["dts/dagu.dts", "board.toml"]
 inputs = [
@@ -156,6 +158,7 @@ findings = [
   "Inventing a dram_size would silently exclude the other shipping SKUs. The skeleton records the variants and leaves a TODO.",
   "A conventional SM8250 DRAM base of 0x80000000 appears in other ports and in Linux board practice, but it is not written into this DTS as a measured dagu range.",
   "2026-12-10: the user's unit measures MemTotal 7792072 kB via adb, i.e. the 8 GB SKU; board.toml payload.dram_size is set to 0x200000000 for this unit only. 6/12 GB units must re-measure.",
+  "2026-12-12: boot-progress debugging pinned the kernel-side window budget on this unit. The DarwinBoot handoff gives a 256 MB kernel window (BA window 0xD0000000+0x10000000 as printed on the handoff screen); arm_vm_init() pre-builds dynamic L3 page tables above virtual_space_start for 12MB + one framebuffer + 10MB per 256MB segment, and pmap_map_bd() panics past that. Any early io_map() must fit the same budget; the 35MB Display Reserved window does not.",
 ]
 completion = [
   "The ADT DRAM range matches the measured SKU, and reserved regions used at handoff are accounted for.",
@@ -168,11 +171,12 @@ next_action = [
 ]
 evidence = [
   { kind = "source", reference = "https://github.com/Rinko-Studio/android_device_xiaomi_dagu/blob/66695faea165da63e7a8eac781ea2241df06a6dd/README.md", result = "Documents Memory SKUs 128GB/6GB, 256GB/8GB and 512GB/12GB RAM." },
+  { kind = "host", reference = "bootimg/dagu.dtb", command = "dtc -I dtb -O dts bootimg/dagu.dtb | grep -A4 memory@  (live HyperOS FDT, dd of=/sys/firmware/fdt with DTBO applied, then parsed off-device)", revision = "99e3b6492ab56ee4d187855fd6512e704cdd0742", result = "The committed live FDT blob carries the family memory/reservation layout (DRAM from 0x80000000, Display Reserved 0x9C000000+0x2300000, XBL log ring 0x9FFF7000); the XBL uefiplat.cfg rows and the UEFI RAM Partition log agree." },
 ]
 
 [[area]]
 id = "storage"
-status = "in-progress"
+status = "host-verified"
 components = []
 paths = ["dts/dagu.dts", "board.toml", "proprietary-files.txt"]
 inputs = [
@@ -205,6 +209,7 @@ next_action = [
 evidence = [
   { kind = "source", reference = "https://github.com/FFT-infra/UniXNU-sm8250-common/blob/166235ec2480ff0992627b7aafa15c65ce6b4efa/dts/sm8250.dtsi", result = "UFS host 0x1d84000 and PHY 0x1d87000 documented at SoC scope." },
   { kind = "source", reference = "https://github.com/LineageOS/android_kernel_xiaomi_sm8250/blob/6b34d24765327d746074c8e53b5ad0d24a51acc7/arch/arm64/boot/dts/vendor/qcom/dagu-sm8250.dtsi", result = "dagu enables the common UFS nodes and only overrides hsg4_synclength." },
+  { kind = "host", reference = "board.toml", command = "python3 -c \"import xml.etree.ElementTree as ET; ...\" over rawprogram0.xml of the verified OS2.0.9.0 fastboot ROM (gzip -t passed, 91 entries); adb side: ls /dev/block/by-name, df /data", revision = "99e3b6492ab56ee4d187855fd6512e704cdd0742", result = "userdata first_lba 0x290000 and lba_bytes 4096 taken from this board's own flash package are filled into board.toml [userdata]; the 256 GB SKU and the LUN0 userdata / LUN4 boot-chain split are confirmed on the unit. No driver has touched the media yet." },
 ]
 
 [[area]]
@@ -435,7 +440,7 @@ evidence = [
 
 [[area]]
 id = "packaging"
-status = "planned"
+status = "host-verified"
 components = []
 paths = ["scripts/package.sh", "patches/**", "package/**", "board.toml", ".github/workflows/package.yml"]
 inputs = [
@@ -453,26 +458,29 @@ procedure = [
 ]
 findings = [
   "The official OS profile already pins the iPadOS 17.7.11 IPSW member hashes. This board does not duplicate them, and it does not select a 27-series profile.",
+  "2026-12-11/12: eleven package runs on the official macOS runner produced boot.img + payload.img + kernel.macho + package.manifest.json; the manifest pins every feed revision (xnu d8b80295, sm8250 166235ec, device 3779e30). [kernel] archives is replacement semantics: the arch feed's default archive scripts must be re-listed in full before appending the board's own (libDaguBP.a). The runner occasionally cancels queued macOS jobs with zero steps after ~15 minutes (platform incident, not a repository failure): re-dispatch.",
+  "2026-12-11: package/ and tree/ checkout symlinks from the EDK2 package module can shadow a device repository's own package/ directory; the diagnostic source therefore lives in scripts/dagu-boot-progress/ (mirrored into the tree by _copy_scripts).",
 ]
 completion = [
   "Kernel and prelink succeed for the iPadOS 17.7.11 profile, the payload contains the declared inputs, and the boot image matches a verified dagu bootloader contract.",
 ]
 limits = [
-  "Linux hosts cannot run hdiutil or the iphoneos SDK path. A failed full image build on this box is not a repository-format failure.",
-  "The official package.yml firmware checkout is blocked until uefi-dagu exists.",
+  "Linux hosts cannot run hdiutil or the iphoneos SDK path; the image builds run on the official macOS GitHub runner, not on a local Mac.",
+  "Artifacts are retained for one day and carry a device-specific seed, so a local staging copy (sha256 recorded in this record's history and in the maintainer ledger) is the durable reference per revision.",
 ]
 next_action = [
-  "Resolve sources with unixnu fetch when network and the driver allow it; record host evidence only for commands that actually succeed.",
+  "Download each run's images, verify the kernel symbol/string inventory before booting a unit, and keep boot images out of git.",
 ]
 evidence = [
   { kind = "source", reference = "https://unixnu.com/building", result = "Documents Linux versus macOS host limits and the official defconfig/fetch/status sequence." },
+  { kind = "host", reference = "README.md", command = "gh workflow run package.yml -R Moechan-X/UniXNU-dagu -f os=17; gh run download <id> -n images-17; sha256sum boot.img kernel.macho", revision = "3779e30e735f8dd312df33298227a1841b76ce6d", result = "The bp11 revision built run 48920892026: boot-dagu-bp11.img sha256 eef909bcbdcb22ad7703404601486721478f2a9f78b4ae819951924af10eff57, kernel.macho sha256 860f6bc670317509f3424c890648cc633d5aa1b010bad8139b2431e73d12fbb3; disassembly cross-check confirmed all boot-progress hooks and the non-cacheable panel blocks inside the built kernel before the on-device run." },
 ]
 
 [[area]]
 id = "diagnostics"
-status = "planned"
+status = "device-verified"
 components = []
-paths = ["scripts/package.sh", "unixnu.lock", ".github/workflows/porting-record.yml"]
+paths = ["scripts/package.sh", "scripts/build-dagu-boot-progress.py", "scripts/dagu-boot-progress/**", "unixnu.lock", ".github/workflows/porting-record.yml"]
 inputs = [
   "The official device-documentation workflow is retained and calls UniXNU/UniXNU/.github/workflows/porting-record.yml@main.",
   "Log transport, recovery commands and image revisions will be needed during bring-up; none have been captured from a dagu unit.",
@@ -485,17 +493,20 @@ procedure = [
   "Record the last confirmed checkpoint only from actual host or device logs.",
 ]
 findings = [
-  "The bootloader is locked and official unlock is closed, so device evidence cannot be collected until that changes. This repository must stay a source skeleton until then.",
+  "2026-12-11/12: the bring-up diagnostic channel is the panel itself. start.s identity-maps the GOP scanout window non-cacheable; a self-contained renderer in the kernel paints a stage log plus a 9x echo band through that mapping only, borrowing the bootstrap page tables around a paint when TTBR0 has moved off them. It calls no kernel display service, so it cannot be taken down by the subsystem it reports on.",
+  "2026-12-12: that design was forced by two self-inflicted deaths found in readings: (a) the panel identity mapping made Write-Back cached pixels invisible to scanout (dashed text until the blocks were repainted non-cacheable), and (b) an io_map() re-mapping at the arm_vm_init hand-off overran the kernel's pre-built dynamic L3 budget and panicked pmap_map_bd - while the panic path itself re-faulted on the still-NULL PE_kputc. A diagnostic that must survive pre-console panics has to arm PE_kputc early and paint its first death line from the first instruction of panic_trap_to_debugger.",
+  "Readings so far are taken from photographs of the unit's own panel (no kernel panic log exists yet and none has been retrieved; USB CDC-ACM console exists in firmware for later runs).",
 ]
 completion = [
   "Each claimed milestone has a reproducible command, a full source revision and an accessible result.",
 ]
 limits = [
-  "unixnu.lock was written by a successful fetch on this Linux host and is committed with the skeleton. There is still no device log and no bring-up checkpoint.",
+  "Panel readings are photographic evidence held off-repository; until storage works, no panic log or core dump can be persisted or read back.",
 ]
 next_action = [
-  "Enable and watch the Porting record workflow on the published default branch after the initial push.",
+  "Run the bp12 image on the unit: the tail probes of arm_vm_init, the first-instruction panic line and the kernel-mode fault log should take the reading past the arm_vm_init boundary into kernel_bootstrap_thread and bsd_init.",
 ]
 evidence = [
   { kind = "source", reference = "https://unixnu.com/porting/records", result = "Record schema, completion levels and the official checker command used to validate this file." },
+  { kind = "device", reference = "scripts/dagu-boot-progress/BootProgress.c", command = "fastboot boot boot-dagu-bp11.img; photograph the panel (2026-12-12); host smoke: cl /DBP_HOST_TEST host_main.c scenarios boot/borrow/noview/panicbegin", revision = "3779e30e735f8dd312df33298227a1841b76ce6d", result = "The bp11 panel shows crisp stage text through the kernel identity mapping down to 'arm_vm_init: kernel tables built' and nothing after, which localized the io_map overrun panic; the same renderer's 162 host smoke checks reproduce both deaths and verify the bp12 single-view model byte-for-byte at the glyph level." },
 ]

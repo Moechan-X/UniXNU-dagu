@@ -903,6 +903,24 @@ boot_progress_stage(const char *msg)
 	bp_line(msg ? msg : "", COLOR_FG);
 }
 
+/* exec-path trail for a named process (kern_exec.c). */
+void
+boot_progress_process_stage(int pid, const char *name, const char *msg)
+{
+	char buf[QUEUE_LEN];
+	unsigned pos = 0;
+	bp_puts(buf, sizeof buf, &pos, "proc ");
+	bp_puts(buf, sizeof buf, &pos, name ? name : "?");
+	bp_puts(buf, sizeof buf, &pos, "[");
+	bp_put_dec(buf, sizeof buf, &pos, (uint64_t)(unsigned)pid);
+	bp_puts(buf, sizeof buf, &pos, "] ");
+	if (msg) {
+		bp_puts(buf, sizeof buf, &pos, msg);
+	}
+	buf[pos] = 0;
+	bp_line(buf, COLOR_FG);
+}
+
 /*
  * sleh_synchronous[_sp1], kernel mode only, the first few. A synchronous
  * exception is not a death (the kernel recovers from copy faults), but one
